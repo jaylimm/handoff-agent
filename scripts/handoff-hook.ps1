@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Optional lifecycle hook handler for handoff-agent (Antigravity SessionStart; Claude Code PreCompact).
 

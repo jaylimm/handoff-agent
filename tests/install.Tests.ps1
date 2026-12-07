@@ -333,4 +333,18 @@ Describe 'install.ps1 - Modes, Bundles, Hooks & Safety' {
             Assert-NotContains $txt '../handoff-save/scripts/handoff.ps1' "$s/SKILL.md must use <skill folder>/scripts/handoff.ps1"
         }
     }
+
+    It 'keeps the four handoff.ps1 copies identical and every PowerShell file saved with a UTF-8 BOM (needed by PS 5.1)' {
+        $root = Get-HandoffRepoRoot
+        $hashes = @(Get-ChildItem -Path (Join-Path $root 'skills\*\scripts\handoff.ps1') | Get-FileHash | Select-Object -ExpandProperty Hash -Unique)
+        Assert-Equal $hashes.Count 1 'skills/*/scripts/handoff.ps1 copies have drifted; copy handoff-save''s version to the others'
+
+        $noBom = @(Get-ChildItem -Path $root -Recurse -File -Include *.ps1, *.psd1 |
+            Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } |
+            Where-Object {
+                $b = [IO.File]::ReadAllBytes($_.FullName)
+                -not ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
+            } | ForEach-Object { $_.FullName.Substring($root.Length + 1) })
+        Assert-Equal $noBom.Count 0 "PowerShell files missing a UTF-8 BOM: $($noBom -join ', ')"
+    }
 }

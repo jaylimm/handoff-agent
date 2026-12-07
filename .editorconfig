@@ -1,0 +1,10 @@
+root = true
+
+[*]
+end_of_line = crlf
+insert_final_newline = true
+charset = utf-8
+
+# Windows PowerShell 5.1 reads BOM-less scripts as ANSI, which breaks any non-ASCII character.
+[*.{ps1,psd1,psm1}]
+charset = utf-8-bom

@@ -75,6 +75,7 @@ Exit codes: `0` OK, `1` error / not savable, `2` possible secrets (not saved).
 4. **Validate drafts.**
    - Run `check` (passing `-Slot`/`-Branch` if used) and `check -Facts` (if a facts draft was written).
    - Fix any `NOT SAVABLE` errors (missing/duplicate/empty/cross-file sections or over hard line limit) before showing the user.
+   - If `check` prints **Accuracy** warnings (the note's file list doesn't match git), fix the note: correct wrong paths, add changed files that matter, remove files you didn't actually change, and tag read-only references with `[read]`. Re-run `check`. Leave a warning only when it is intentional (for example an unrelated changed file), and list any remaining warnings in the preview in step 5 so the user sees them before saving.
 
 5. **Review with clickable 1-click Save / Cancel buttons (no typing `"save"`).**
    - Show the preview in chat:

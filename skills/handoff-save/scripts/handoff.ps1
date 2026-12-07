@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Helper for the handoff skills. Works in Windows PowerShell 5.1 and PowerShell 7.
 
@@ -14,6 +14,7 @@
       changes  List commits and changed files since the note was saved (safe on non-git and 0-commit repos).
                -Preview adds a bounded diff for changed files mentioned in "Modified Files & Key Changes".
       check    Validate the draft (sections, lint, size, possible secrets with finding IDs) without saving.
+               For notes it also warns when "Modified Files & Key Changes" doesn't match git (accuracy check).
       edit     Copy the saved body (or .prev.1.md with -Prev) into the draft file for editing.
       save     Validate the draft, add the auto-generated header, rotate backups (.prev.1/.prev.2/.prev.3),
                and atomically replace the target. Supports -WithFacts (paired atomic commit + rollback),
@@ -68,7 +69,7 @@ if (-not $HasCustomWarn) { $WarnLines = if ($Facts) { 140 } else { 150 } }
 if (-not $HasCustomMax) { $MaxLines = if ($Facts) { 150 } else { 250 } }
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 # Windows PowerShell 5.1 writes redirected stdout in the OEM code page; agents read it as UTF-8.
-try { if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = $Utf8 } } catch { }
+try { if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = $Utf8 } } catch { Write-Verbose "Could not set UTF-8 output encoding ($_)" }
 $FormatVersion = 2
 $MaxListed = 20
 $MaxPreviewPerFile = 30
@@ -739,7 +740,7 @@ function Move-LegacyBackup([string]$TargetPath) {
     $legacy = $TargetPath -replace '\.md$', '.prev.md'
     $first = (Get-BackupPaths $TargetPath)[0]
     if ((Test-Path -LiteralPath $legacy) -and -not (Test-Path -LiteralPath $first)) {
-        try { Move-Item -LiteralPath $legacy -Destination $first -Force } catch { }
+        try { Move-Item -LiteralPath $legacy -Destination $first -Force } catch { Write-Verbose "Could not rename legacy backup $legacy ($_)" }
     }
 }
 
@@ -896,6 +897,117 @@ function Test-PathMentioned([string]$RepoPath, [string[]]$Candidates) {
     return $false
 }
 
+function Get-NoteFileRefs([string]$Body, [string]$Root) {
+    # File/folder references in "## Modified Files & Key Changes"; lines tagged [read] are read-only references.
+    $sec = Get-MarkdownSections $Body | Where-Object { $_.Name -eq 'Modified Files & Key Changes' } | Select-Object -First 1
+    if (-not $sec) { return @() }
+    $refs = [ordered]@{}
+    $inFence = $false
+    $fenceChar = ''
+    foreach ($line in $sec.Lines) {
+        if (-not $inFence -and $line -match '^\s*(`{3,}|~{3,})') {
+            $inFence = $true; $fenceChar = $Matches[1].Substring(0, 1); continue
+        }
+        if ($inFence) {
+            if ($line -match ('^\s*' + [regex]::Escape($fenceChar) + '{3,}\s*$')) { $inFence = $false }
+            continue
+        }
+        $isRead = $line -match '(?i)\[read\]'
+        $tokens = @()
+        foreach ($m in [regex]::Matches($line, '`([^`]+)`')) { $tokens += , @($m.Groups[1].Value, $true) }
+        $plain = [regex]::Replace($line, '`[^`]+`', ' ')
+        foreach ($t in ($plain -split '\s+')) { if ($t) { $tokens += , @($t, $false) } }
+        foreach ($pair in $tokens) {
+            $tok = $pair[0].Trim().Trim('(', ')', '<', '>', ',', ';', '"', "'", '*')
+            $tok = $tok.TrimEnd('.', ':', ',')
+            $tok = $tok -replace '#L\d+(?:-L?\d+)?$', '' -replace ':\d+(?:[-:]\d+)?$', ''
+            $tok = ($tok -replace '\\', '/') -replace '^\./', ''
+            if (-not $tok -or $tok -match '\s' -or $tok -match '^(?:[a-z]+:)?//' -or $tok -match '[=*?|$(){}]') { continue }
+            if ($tok -match '^[A-Za-z]:/') {
+                $rootNorm = ($Root -replace '\\', '/').TrimEnd('/') + '/'
+                if (-not $tok.StartsWith($rootNorm, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                $tok = $tok.Substring($rootNorm.Length)
+            }
+            $hasExt = $tok -match '\.[A-Za-z][A-Za-z0-9]{0,7}$'
+            $hasSlash = $tok.Contains('/')
+            # Plain-text tokens must contain a folder separator; backticked tokens may be bare file names.
+            if (-not ($hasSlash -or ($pair[1] -and $hasExt))) { continue }
+            if ($tok -notmatch '^[\w@.\[\]+~-][\w@.\[\]+~/-]*$') { continue }
+            if (-not $refs.Contains($tok)) { $refs[$tok] = $isRead } elseif (-not $isRead) { $refs[$tok] = $false }
+        }
+    }
+    return @($refs.Keys | ForEach-Object { [pscustomobject]@{ Path = $_; ReadOnly = [bool]$refs[$_] } })
+}
+
+function Test-RefMatchesPath([string]$Ref, [string]$RepoPath) {
+    $p = $RepoPath -replace '\\', '/'
+    $r = $Ref.TrimEnd('/')
+    if ([string]::Equals($p, $r, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($p.EndsWith("/$r", [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    # Folder reference: any file under it.
+    if ($p.StartsWith("$r/", [StringComparison]::OrdinalIgnoreCase) -or $p.IndexOf("/$r/", [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    return $false
+}
+
+function Get-NoteAccuracy([string]$Root, [string]$Body, $PrevNoteInfo) {
+    # Cross-checks the note's file list against git. Warnings only; never blocks a save.
+    $result = [pscustomobject]@{ Available = $false; Baseline = ''; Warnings = @() }
+    $git = Get-GitState $Root
+    if (-not $git.IsGit) { return $result }
+    $result.Available = $true
+
+    $changed = New-Object System.Collections.Generic.List[string]
+    $uncommitted = @(@((Get-NumStat $Root $(if ($git.HeadSha) { 'HEAD' } else { $null })).Keys) + @(Get-Untracked $Root))
+    foreach ($p in $uncommitted) { $changed.Add($p) }
+
+    $sessionCommitted = @()
+    $baseSha = $null
+    if ($PrevNoteInfo -and $PrevNoteInfo.HeadRef -and $git.HeadSha) {
+        $baseSha = Invoke-Git $Root @('rev-parse', '--verify', '--quiet', "$($PrevNoteInfo.HeadRef)^{commit}") | Select-Object -First 1
+        if ($baseSha -and -not (Test-Git $Root @('merge-base', '--is-ancestor', $baseSha, 'HEAD'))) { $baseSha = $null }
+    }
+    if ($baseSha) {
+        $result.Baseline = "uncommitted changes + commits since the last saved note ($($baseSha.Substring(0, 12)))"
+        $sessionCommitted = @(Invoke-Git $Root @('-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', $baseSha, 'HEAD') | Where-Object { $_ })
+    } elseif ($git.HeadSha) {
+        $result.Baseline = 'uncommitted changes + commits from the last 24 hours (no earlier note to compare with)'
+        $sessionCommitted = @(Invoke-Git $Root @('-c', 'core.quotepath=off', 'log', '--since=24.hours', '--name-only', '--pretty=format:', '--no-renames') | Where-Object { $_ })
+    } else {
+        $result.Baseline = 'uncommitted changes (no commits yet)'
+    }
+    foreach ($p in $sessionCommitted) { $changed.Add($p) }
+    $changedList = @($changed | Select-Object -Unique)
+
+    $refs = @(Get-NoteFileRefs $Body $Root)
+    $tracked = @(Invoke-Git $Root @('-c', 'core.quotepath=off', 'ls-files') | Where-Object { $_ })
+    $known = @($tracked) + @($changedList)
+    $warnings = @()
+
+    foreach ($ref in $refs) {
+        $isChanged = @($changedList | Where-Object { Test-RefMatchesPath $ref.Path $_ }).Count -gt 0
+        if ($isChanged) { continue }
+        $exists = (Test-Path -LiteralPath (Join-Path $Root $ref.Path)) -or (@($known | Where-Object { Test-RefMatchesPath $ref.Path $_ }).Count -gt 0)
+        if (-not $exists) {
+            $warnings += "'$($ref.Path)' is not in the repo - check the path (typo, renamed, or wrong project?)"
+        } elseif (-not $ref.ReadOnly) {
+            $warnings += "'$($ref.Path)' is listed but has no changes - fix it, or tag the line [read] if it is only a reference"
+        }
+    }
+
+    # Changed files the note never mentions: uncommitted always; committed only when the baseline is the previous note.
+    $mustMention = @($uncommitted) + $(if ($baseSha) { $sessionCommitted } else { @() })
+    $missing = @($mustMention | Select-Object -Unique | Where-Object {
+        $p = $_
+        @($refs | Where-Object { Test-RefMatchesPath $_.Path $p }).Count -eq 0
+    })
+    $shown = @($missing | Select-Object -First 10)
+    foreach ($p in $shown) { $warnings += "'$p' changed but is not mentioned - add it if it matters to the next session" }
+    if ($missing.Count -gt $shown.Count) { $warnings += "...and $($missing.Count - $shown.Count) more changed file(s) not mentioned" }
+
+    $result.Warnings = $warnings
+    return $result
+}
+
 function Ensure-WorktreeFactsMigrated([string]$CheckoutRoot, [string]$CanonicalRoot, [string]$CanonicalFactsPath) {
     if ([string]::Equals($CanonicalRoot, $CheckoutRoot, [StringComparison]::OrdinalIgnoreCase)) { return }
     if (Test-Path -LiteralPath $CanonicalFactsPath) { return }
@@ -905,9 +1017,8 @@ function Ensure-WorktreeFactsMigrated([string]$CheckoutRoot, [string]$CanonicalR
     if ($m.Status -eq 'YES') {
         # Re-own the migrated file so every worktree (and the main checkout) passes the repo-match check.
         $text = [IO.File]::ReadAllText($localFacts, $Utf8)
-        $owner = [regex]::Escape($m.Owner)
-        $text = [regex]::Replace($text, "<!-- handoff-root: $owner -->", { param($x) "<!-- handoff-root: $CanonicalRoot -->" })
-        $text = [regex]::Replace($text, "\*\*Root:\*\* ``$owner``", { param($x) "**Root:** ``$CanonicalRoot``" })
+        $text = $text.Replace("<!-- handoff-root: $($m.Owner) -->", "<!-- handoff-root: $CanonicalRoot -->")
+        $text = $text.Replace("**Root:** ``$($m.Owner)``", "**Root:** ``$CanonicalRoot``")
         $tmp = Write-TempFile $CanonicalFactsPath $text
         Move-Item -LiteralPath $tmp -Destination $CanonicalFactsPath -Force
     }
@@ -1274,6 +1385,19 @@ switch ($Command) {
             Format-Secrets $blocked
         }
         $warn = $blocked.Count -gt 0 -or $d.Lines -gt $WarnLines
+        if (-not $Facts -and -not $d.Problems) {
+            $prevInfo = if ($notePath -and (Test-Path -LiteralPath $notePath)) { Read-Note $notePath } else { $null }
+            $acc = Get-NoteAccuracy $root $d.Body $prevInfo
+            if (-not $acc.Available) {
+                "Accuracy: skipped (not a git repo)"
+            } elseif ($acc.Warnings.Count -eq 0) {
+                "Accuracy: OK (file list matches $($acc.Baseline))"
+            } else {
+                "Accuracy: $($acc.Warnings.Count) warning(s) - compared with $($acc.Baseline):"
+                $acc.Warnings | ForEach-Object { " - $_" }
+                $warn = $true
+            }
+        }
         if ($d.Problems) {
             "Result:   NOT SAVABLE - $($d.Problems -join '; ')"
             exit 1

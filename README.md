@@ -7,6 +7,7 @@ Per-project session handoff notes for **VS Code Copilot**, **VS Code Insiders**,
 - **Worktree-shared lasting facts.** Decisions, `Don't Do` rules, and build/test commands live in a `.facts.md` file keyed by git common dir so `git worktree` checkouts share the same project knowledge.
 - **Optional slots for parallel tasks.** One default note per checkout, plus opt-in `-Slot <name>` or `-Branch` notes when juggling parallel branches or chats.
 - **Repo-checked & secret-scanned.** Resume verifies repo match, distinguishes branch switches/resets/rewrites, detects worktree drift, strips credentials from remote URLs, and blocks suspected secrets with per-finding allowlist IDs.
+- **Accuracy check before saving.** `check` compares the note's "Modified Files" list with git and warns about changed files the note forgets, files it claims changed that didn't, and paths that don't exist. Tag read-only reference files `[read]`. Warnings never block a save.
 
 ## Project Structure
 
@@ -149,3 +150,7 @@ Run the automated test suite locally in Windows PowerShell 5.1 and/or PowerShell
 powershell -NoProfile -Command "Import-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99; Invoke-Pester -Path .\tests"
 pwsh -NoProfile -Command "Import-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99; Invoke-Pester -Path .\tests"
 ```
+
+Lint with the same rules CI uses: `Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1`.
+
+For what automated tests can't cover (buttons in each tool, note accuracy), follow [tests/MANUAL-TEST.md](tests/MANUAL-TEST.md).

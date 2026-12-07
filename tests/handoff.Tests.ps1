@@ -696,6 +696,56 @@ Describe 'handoff.ps1 - Concurrency, Backups & AutoDraft' {
         }
     }
 
+    It 'check cross-checks the note file list against git (warnings only, never blocks)' {
+        $sb = New-TestSandbox
+        try {
+            Initialize-TestGitRepo -Sandbox $sb
+            foreach ($rel in @('src/auth.ts', 'src/login.ts', 'src/app/[id]/page.tsx')) {
+                Write-Utf8NoBom -Path (Join-Path $sb.RepoDir $rel) -Content "v1`n"
+            }
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('add', '-A') -Sandbox $sb
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('commit', '-m', 'add sources') -Sandbox $sb
+            $info = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            $draftPath = Get-InfoField -Output $info.Output -Label 'Draft'
+
+            # Baseline note, so the comparison uses "changes since the last saved note"
+            Write-Utf8NoBom -Path $draftPath -Content (New-ValidNoteDraft)
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save')).ExitCode 0
+
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir 'src/auth.ts') -Content "v2`n"
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir 'src/new.ts') -Content "new`n"
+            $modified = @(
+                '- `src/new.ts:1` - new helper'
+                '- `src/login.ts:12` - claims a change that never happened'
+                '- `src/app/[id]/page.tsx` [read] - routing reference only'
+                '- src/ghost/missing.ts - path that does not exist'
+                '- Ran `npm test` and called `refresh()`'
+            ) -join "`n"
+            Write-Utf8NoBom -Path $draftPath -Content (New-ValidNoteDraft -Modified $modified)
+            $res = Invoke-Handoff -Sandbox $sb -Arguments @('check')
+            Assert-Equal $res.ExitCode 0 "check must not fail on accuracy warnings: $($res.Output)"
+            Assert-Match $res.Output 'Accuracy:\s+3 warning'
+            Assert-Contains $res.Output "'src/login.ts' is listed but has no changes"
+            Assert-Contains $res.Output "'src/ghost/missing.ts' is not in the repo"
+            Assert-Contains $res.Output "'src/auth.ts' changed but is not mentioned"
+            Assert-NotContains $res.Output "'src/new.ts'"
+            Assert-NotContains $res.Output 'page.tsx'
+            Assert-NotContains $res.Output 'npm'
+
+            $fixed = @(
+                '- `src/new.ts:1` - new helper'
+                '- `src/auth.ts` - refresh fix'
+                '- `src/login.ts` [read] - reference'
+            ) -join "`n"
+            Write-Utf8NoBom -Path $draftPath -Content (New-ValidNoteDraft -Modified $fixed)
+            $ok = Invoke-Handoff -Sandbox $sb -Arguments @('check')
+            Assert-Match $ok.Output 'Accuracy:\s+OK'
+            Assert-Match $ok.Output 'Result:\s+OK\s*$'
+        } finally {
+            Remove-TestSandbox $sb
+        }
+    }
+
     It 'writes deterministic .auto-draft.md with save -AutoDraft without touching saved note or user draft' {
         $sb = New-TestSandbox
         try {

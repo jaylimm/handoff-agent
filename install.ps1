@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Installs, updates, diagnoses, or uninstalls handoff-agent skills, agents, plugin bundles, and optional hooks for
     VS Code, VS Code Insiders, Copilot CLI, Codex, Claude Code, and Antigravity. Works in Windows PowerShell 5.1 and PowerShell 7.
@@ -180,7 +180,9 @@ function Remove-Installed([string]$Path) {
     return $true
 }
 
-function Remove-SkillsInDir([string]$Dir, [string]$Reason) {
+function Remove-SkillsInDir {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSShouldProcess', '', Justification = 'Uses the script-level $PSCmdlet so -WhatIf on install.ps1 applies.')]
+    param([string]$Dir, [string]$Reason)
     $n = 0
     foreach ($s in $skills) {
         $p = Join-Path $Dir $s.Name
@@ -258,7 +260,9 @@ function ConvertTo-OrderedMap($Obj) {
     return $Obj
 }
 
-function Update-ClaudeSettingsHooks([string]$SettingsPath, [string]$HookScriptPath, [bool]$InstallMode) {
+function Update-ClaudeSettingsHooks {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSShouldProcess', '', Justification = 'Uses the script-level $PSCmdlet so -WhatIf on install.ps1 applies.')]
+    param([string]$SettingsPath, [string]$HookScriptPath, [bool]$InstallMode)
     $exists = Test-Path -LiteralPath $SettingsPath
     if (-not $InstallMode -and -not $exists) { return $false }
 
@@ -441,7 +445,7 @@ function Invoke-Doctor {
         $pJsonPath = Join-Path $agyPluginDir 'plugin.json'
         $pVer = 'unknown'
         if (Test-Path -LiteralPath $pJsonPath) {
-            try { $pVer = ([IO.File]::ReadAllText($pJsonPath, $Utf8NoBom) | ConvertFrom-Json).version } catch {}
+            try { $pVer = ([IO.File]::ReadAllText($pJsonPath, $Utf8NoBom) | ConvertFrom-Json).version } catch { Write-Verbose "Doctor: could not read $pJsonPath ($_)" }
         }
         $hJsonPath = Join-Path $agyPluginDir 'hooks.json'
         $hEnabled = $false
@@ -449,7 +453,7 @@ function Invoke-Doctor {
             try {
                 $hj = [IO.File]::ReadAllText($hJsonPath, $Utf8NoBom) | ConvertFrom-Json
                 if ($hj.'handoff-session-reminder') { $hEnabled = [bool]$hj.'handoff-session-reminder'.enabled }
-            } catch {}
+            } catch { Write-Verbose "Doctor: could not read $hJsonPath ($_)" }
         }
         $agySkills = @($skills | Where-Object { Test-Path -LiteralPath (Join-Path (Join-Path $agyPluginDir 'skills') $_.Name) })
         $staleAgy = @()
@@ -567,7 +571,7 @@ if ($Uninstall) {
                     if (Test-IsHandoffHookGroup $g) { $claudeHooksWired = $true }
                 }
             }
-        } catch { }
+        } catch { Write-Verbose "Could not read $claudeSettingsPath; treating hooks as not wired ($_)" }
     }
     $wireClaudeHooks = $WithHooks -or $claudeHooksWired
     if ($PSCmdlet.ShouldProcess($claudeSkillsDir, "Install $($skills.Count) standalone handoff skills [for Claude Code]")) {
@@ -645,7 +649,7 @@ if ($Uninstall) {
         try {
             $prevHooks = [IO.File]::ReadAllText($agyHooksJsonPath, $Utf8NoBom) | ConvertFrom-Json
             $agyHooksWasEnabled = [bool](Get-JsonMember (Get-JsonMember $prevHooks 'handoff-session-reminder') 'enabled')
-        } catch { }
+        } catch { Write-Verbose "Could not read $agyHooksJsonPath; treating hooks as disabled ($_)" }
     }
     $agyHooksOn = $WithHooks -or $agyHooksWasEnabled
     $hookLabel = if ($agyHooksOn) { 'hooks enabled' } else { 'hooks disabled' }
