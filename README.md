@@ -47,9 +47,36 @@ handoff-agent/
 - Windows PowerShell 5.1 or PowerShell 7 (Windows only; zero external dependencies)
 - `git` (to clone the repo; enables worktree-shared facts and repo/branch drift checks; non-git folders also work cleanly)
 
+## Install & Download
+
+**Runtime requirements:** Windows PowerShell 5.1 or PowerShell 7 and `git` (no other dependencies).
+
+### Easy Install (paste into your AI tool)
+
+Want your AI tool to set it up for you? Copy this prompt and paste it into a chat in VS Code Copilot, Copilot CLI, Antigravity, Claude Code, or Codex:
+
+```text
+Install https://github.com/jaylimm/handoff-agent on this Windows PC: clone it to %USERPROFILE%\handoff-agent (or git pull if it already exists), run install.ps1 from that folder, then run install.ps1 -Doctor and tell me which tools it installed for and any warnings.
+```
+
+> [!TIP]
+> After it finishes, **fully quit and reopen** each tool (check the system tray, not just the window close button), then start a new chat and type `/handoff` to see the four commands.
+
+### One-command install (PowerShell)
+
+```powershell
+git clone https://github.com/jaylimm/handoff-agent "$HOME\handoff-agent"; powershell -ExecutionPolicy Bypass -File "$HOME\handoff-agent\install.ps1"
+```
+
+- **Update:** `git -C "$HOME\handoff-agent" pull; powershell -ExecutionPolicy Bypass -File "$HOME\handoff-agent\install.ps1"`
+- **Health check:** `powershell -ExecutionPolicy Bypass -File "$HOME\handoff-agent\install.ps1" -Doctor`
+- **Hooks (optional):** add `-WithHooks` to the install command. See [Environment Setup](#environment-setup) for every flag.
+
+**Environment override:** `HANDOFF_DIR` (default `%USERPROFILE%\.copilot\handoffs`) moves where notes and facts are stored. `HANDOFF_HOOKS=0` turns hooks off without uninstalling.
+
 ## Environment Setup
 
-Do this once per PC, in a normal PowerShell window (not inside an editor).
+The step-by-step manual install. Do this once per PC, in a normal PowerShell window (not inside an editor).
 
 1. **Open each tool at least once**, so its settings folder exists. The installer skips tools it can't find (unless explicitly selected via `-Tools`).
 2. **Clone the repo** anywhere; it doesn't need to be an editor project:
