@@ -152,5 +152,3 @@ pwsh -NoProfile -Command "Import-Module Pester -MinimumVersion 5.5.0 -MaximumVer
 ```
 
 Lint with the same rules CI uses: `Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1`.
-
-For what automated tests can't cover (buttons in each tool, note accuracy), follow [tests/MANUAL-TEST.md](tests/MANUAL-TEST.md).
