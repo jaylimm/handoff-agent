@@ -1,0 +1,12 @@
+{
+  "handoff-session-reminder": {
+    "enabled": false,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"./scripts/handoff-hook.ps1\"",
+        "timeout": 10
+      }
+    ]
+  }
+}

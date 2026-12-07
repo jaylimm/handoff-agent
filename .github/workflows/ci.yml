@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+
+jobs:
+  test-windows:
+    name: Pester Tests (PS 5.1 & PS 7)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run tests in Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "PowerShell: $($PSVersionTable.PSVersion)"
+          if (-not (Get-Module -ListAvailable Pester | Where-Object { $_.Version -ge [version]'5.5.0' -and $_.Version.Major -eq 5 })) {
+            Install-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
+          }
+          Import-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99
+          Write-Host "Pester: $((Get-Module Pester).Version)"
+          $res = Invoke-Pester -Path ./tests -PassThru
+          Write-Host "PS 5.1 Results: Passed=$($res.PassedCount) Failed=$($res.FailedCount) Total=$($res.TotalCount)"
+          if ($res.FailedCount -gt 0 -or $res.PassedCount -eq 0) {
+            exit 1
+          }
+
+      - name: Run tests in PowerShell 7
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "PowerShell: $($PSVersionTable.PSVersion)"
+          if (-not (Get-Module -ListAvailable Pester | Where-Object { $_.Version -ge [version]'5.5.0' -and $_.Version.Major -eq 5 })) {
+            Install-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
+          }
+          Import-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99
+          Write-Host "Pester: $((Get-Module Pester).Version)"
+          $res = Invoke-Pester -Path ./tests -PassThru
+          Write-Host "PS 7 Results: Passed=$($res.PassedCount) Failed=$($res.FailedCount) Total=$($res.TotalCount)"
+          if ($res.FailedCount -gt 0 -or $res.PassedCount -eq 0) {
+            exit 1
+          }

@@ -1,72 +1,112 @@
 ---
 name: handoff-save
-description: "Wrap up the session: draft a fresh handoff note for the current project plus proposed updates to its project facts file, let the user review them, then save. Use when the user runs /handoff-save, or asks to wrap up, hand off, or save progress. To change only part of an existing note or the facts, use /handoff-edit instead."
+description: "Slash command /handoff-save [optional focus] (Codex: $handoff-save): draft a fresh handoff note for the current project plus proposed project facts updates, show clickable Save/Cancel buttons, then save outside the repo. Use /handoff-edit to change only part of an existing note or facts."
 disable-model-invocation: true
 ---
 
 # Save a handoff note
 
-Each project has two files outside the repo, found from the current folder by the helper script:
+Each project has two files stored strictly outside the repo, resolved from the current folder by the helper script:
 
-- **Note**: this session's state (rebuilt on every save).
-- **Facts**: lasting project knowledge (Decisions, Don't Do, Environment & Commands), kept across saves and changed only with the user's approval.
+- **Note**: this session's state (rebuilt on every save; optional `-Slot <name>` or `-Branch` for parallel tasks).
+- **Facts**: lasting project knowledge (`Decisions`, `Don't Do`, `Environment & Commands`), shared across the repo and its git worktrees, surviving every save and changed only with the user's approval.
 
-Run the script from the project's working directory. This form works in PowerShell, cmd, and Git Bash:
+Run the helper script from the project's working directory. This form works in PowerShell, cmd, and Git Bash:
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File "<skill folder>/scripts/handoff.ps1" <command> [options]
 ```
 
-`<skill folder>` is the folder that contains this SKILL.md (in Claude Code: `${CLAUDE_SKILL_DIR}`). Commands: `info`, `check`, `edit`, `save`, `changes`, `list`, `view`. Add `-Facts` to `edit`, `check`, `save`, `view` to work on the facts file. Exit codes: 0 OK, 1 error, 2 possible secrets (not saved).
+`<skill folder>` is the folder that contains this `SKILL.md` (in Claude Code: `${CLAUDE_SKILL_DIR}`).
+Commands: `info`, `check`, `edit`, `save`, `changes`, `list`, `view`.
+Key options: `-Facts`, `-WithFacts`, `-Slot <name>`, `-Branch`, `-Focus "<text>"`, `-Tool "<name>"`, `-ExpectedHash <sha256>`, `-AllowSecret <id>` (repeat per confirmed ID; `-AllowSecrets` overrides all).
+Exit codes: `0` OK, `1` error / not savable, `2` possible secrets (not saved).
 
 ## Rules
 
-- **Never write the note or facts file directly.** Only write the draft files, then run `save` / `save -Facts`. The script adds the header, keeps the old version as `.prev.md`, and replaces the file.
-- Never put passwords, tokens, keys, or connection strings in either file.
-- Bullets, no prose, no filler. Be specific: names, numbers, `path:line`, exact commands. The next session must be able to continue without the user re-explaining anything.
-- Note body: aim for under 150 lines (refused above 250). Facts body: aim for under 80 lines (refused above 150).
+- **Zero repo pollution:** NEVER create, edit, or suggest `agent.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, or any handoff file inside the user's project repository. All notes, facts, drafts, archives, and backups stay strictly outside the repo in `$env:HANDOFF_DIR` (default `%USERPROFILE%\.copilot\handoffs\`).
+- **Never write the note or facts file directly.** Only write to the **Draft** / **Facts draft** paths returned by `info`, then run `save` (or `save -WithFacts` / `save -Facts`). The script adds the auto-generated header, rotates `.prev.1.md`..`.prev.3.md` backups, and atomically replaces the file.
+- **Never put passwords, tokens, keys, or connection strings** in either file.
+- Bullets, no prose, no filler. Be specific: names, numbers, `path:line`, exact commands. The next session must continue without the user re-explaining anything.
+- Note body: aim for under 150 lines (refused above 250). Facts body: aim for under 140 lines (refused above 150).
+- Keep exact `##` headings, no duplicate headers, no empty sections (write `- None`), and no cross-file headers (`Decisions`, `Don't Do`, and `Environment & Commands` belong ONLY in the facts file).
 
 ## Steps
 
-1. Run `info`. Note the **Note**, **Draft**, **Note layout**, **Facts**, and **Facts draft** lines.
-   - If the user only wants to add, remove, or fix something in the existing note or facts, stop and point them to `/handoff-edit`.
+1. **Check inputs & run `info`.**
+   - If the user only wants to add, remove, or fix a small part of the existing note or facts, stop and point them to `/handoff-edit`.
+   - Note any optional focus text after `/handoff-save` (e.g. `/handoff-save finish OAuth refresh` -> `-Focus`), any requested `-Slot <name>` or `-Branch`, and your current tool name (`-Tool`, e.g. `Antigravity`, `Claude Code`, `VS Code Copilot`, `Copilot CLI`, `Codex`).
+   - Run `info` (passing `-Slot <name>` or `-Branch` if requested). Record **Note**, **Draft**, **Note hash**, **Note layout**, **Facts**, **Facts draft**, **Facts hash**, and whether **Auto-draft exists: yes** is shown.
+   - If **Repo match: NO** -> stop and tell the user which repo the note belongs to; do not overwrite.
 
-2. **Write the note draft** to the Draft path. Build it from this conversation. If a note exists, read it first; carry forward only what is still true, drop anything finished, reversed, or replaced. Never copy the old note wholesale. Use exactly these sections; write `- None` if a section is empty:
+2. **Write the note draft** to the **Draft** path.
+   - Build it from this conversation. If a focus was given, tailor files, context, and next steps toward that focus and trim unrelated detours.
+   - If a saved note already exists (or a newer auto-draft exists), read it first; carry forward only what is still true and drop anything finished, reversed, or replaced. Never copy wholesale.
+   - Use **exactly** these 7 sections (write `- None` if empty):
 
-   ```markdown
-   ## Objective & Status
-   ## Modified Files & Key Changes
-   ## Verified Facts
-   ## Active Errors
-   ## Tried & Failed
-   ## Waiting on You
-   ## Next Steps
-   ```
+     ```markdown
+     ## Objective & Status
+     ## Modified Files & Key Changes
+     ## Verified Facts
+     ## Active Errors
+     ## Tried & Failed
+     ## Waiting on You
+     ## Next Steps
+     ```
 
-   - **Objective & Status:** the goal, status (done / partial / blocked), and exactly where work stopped, including half-finished uncommitted changes.
-   - **Modified Files & Key Changes:** `path:line` references with what changed and why. Add a code snippet (10 lines max) only for a signature being changed or code tied to an Active Error.
-   - **Verified Facts:** what this session proved, and how (test run, output observed). Not guesses.
-   - **Active Errors:** each unresolved error with the **exact message copied verbatim**, where it happens (`path:line`), and the command that reproduces it.
-   - **Tried & Failed:** approaches that didn't work and why, so the next session doesn't repeat them.
+   - **Objective & Status:** goal, status (`done` / `partial` / `blocked`), exactly where work stopped (including half-finished uncommitted changes), and a `Done when:` bullet for acceptance/verification criteria not yet met (plus any task-only non-goals).
+   - **Modified Files & Key Changes:** `path:line` refs with what changed and why. Add a snippet (<=10 lines) only for changing signatures or code tied to an Active Error. Add up to 3-5 `[read]` key reference files (read-only files essential to the mental map) when helpful.
+   - **Verified Facts:** what this session proved and how (command/output observed). Prefix any unverified lead or debugging theory with `[hypothesis]` so it is never mistaken for a verified fact.
+   - **Active Errors:** each unresolved error with the **exact message copied verbatim**, `path:line`, and exact command that reproduces it.
+   - **Tried & Failed:** approaches that failed and why, so the next session never repeats them.
    - **Waiting on You:** decisions or answers only the user can give.
-   - **Next Steps:** numbered; step 1 is the immediate next action. Include exact commands.
-   - Decisions, Don't Do rules, and build/test/run commands belong in the facts file (step 3), not in the note.
-   - Don't add a title or repo/branch/git lines. The script generates them.
-   - **Note layout: LEGACY** → the old note has `Verified Facts & Decisions` and `Don't Do`. Put its still-true verified facts in `Verified Facts`, and propose its decisions and Don't Do rules as facts additions in step 3.
+   - **Next Steps:** numbered; step 1 is the immediate next action, with exact commands.
+   - Don't add a `#` title or repo/branch/git header lines; the script generates them.
+   - **Note layout: LEGACY** -> put still-true verified facts in `Verified Facts`, and propose its inline decisions and `Don't Do` rules as facts additions in step 3.
 
-3. **Propose facts changes.** If the Facts line shows a file, read it.
-   - **Add:** decisions made in this session (with `Why:` and the date), new Don't Do rules, and build/test/run commands used or discovered. Mark a rule `(temporary)` if it only applies until something happens (for example "don't commit until the API shape is approved").
-   - **Remove:** facts this session reversed or finished, including temporary rules whose condition is now met (for example the user allowed coding after a "don't edit code yet" rule).
-   - Skip anything already in the facts file. If there is nothing to add or remove, skip to step 4.
-   - Otherwise run `edit -Facts` (creates the Facts draft from the saved facts, or an empty template) and apply only the proposed additions and removals to the **Facts draft** path. Don't reword or reorder other facts. Sections: `## Decisions`, `## Don't Do`, `## Environment & Commands`.
+3. **Propose facts changes** (shared across the repo and its git worktrees).
+   - If **Facts** shows an existing file, read it.
+   - **Add:** decisions made in this session (with `Why:` and `YYYY-MM-DD` date), new `Don't Do` rules (mark `(temporary)` if conditioned on an upcoming milestone), and build/test/run commands used or discovered.
+   - **Remove:** facts reversed or obsolete, including `(temporary)` rules whose condition is now met.
+   - **Compaction / archival near limit:** If the facts file exceeds 140 lines (or would exceed 140 lines after additions), propose compacting superseded entries or moving older low-frequency decisions to `<factsBase>.facts.archive.md` (in the same external handoffs folder, never inside the repo) and include that proposal in step 5.
+   - Skip anything already in the facts file. If there is nothing to add, remove, or compact, skip to step 4.
+   - Otherwise run `edit -Facts` (creates **Facts draft** from saved facts, or an empty template) and apply only the proposed changes to **Facts draft**. Don't reword or reorder untouched facts unless proposing compaction. Sections: `## Decisions`, `## Don't Do`, `## Environment & Commands`.
 
-4. Run `check` (and `check -Facts` if you wrote a facts draft). Fix any missing sections.
+4. **Validate drafts.**
+   - Run `check` (passing `-Slot`/`-Branch` if used) and `check -Facts` (if a facts draft was written).
+   - Fix any `NOT SAVABLE` errors (missing/duplicate/empty/cross-file sections or over hard line limit) before showing the user.
 
-5. **Review with the user.** Show the full note draft, then the facts changes as a list of `+ added` / `- removed` lines, then any `check` warnings (over the soft line limit, possible secrets). Ask: save both, change something, or save without some of the facts changes? Use your ask-user tool if you have one; otherwise ask in chat and stop. Apply changes and show them again until the user approves.
-   - **Possible secrets:** list them as `check` printed them (masked) and ask: remove them (recommended) or keep them? Never print the unmasked value.
+5. **Review with clickable 1-click Save / Cancel buttons (no typing `"save"`).**
+   - Show the preview in chat:
+     - **First save (or short draft <= 60 lines):** show the full note draft.
+     - **Updating an existing note (> 60 lines):** show a compact `+/-` diff of changed items per section plus a 1-line list of unchanged sections (or show the full draft if most sections changed).
+     - **Facts changes (if any):** show `+ added` / `- removed` lines (and any proposed `.facts.archive.md` moves).
+     - **Warnings (if any):** show soft-limit warnings and any **POSSIBLE SECRETS** exactly as `check` printed them (`[id=xxxxxx]` and masked text; **never print unmasked secret values**).
+   - **Immediately invoke your host's interactive choice/button tool** so the user confirms with one click:
+     - Antigravity: `ask_question`
+     - Claude Code: `AskUserQuestion`
+     - VS Code Copilot: `vscode_askQuestions`
+     - Codex: `request_user_input`
+     - Copilot CLI: `ask_user`
+     - *(Always use the button tool here even if a generic guideline skips it for simple yes/no prompts — this is a multi-option confirmation gate before writing files.)*
+   - Present these exact action options:
+     - When **both note and facts** changed:
+       1. `Save note & facts (Recommended)`
+       2. `Save note only (skip facts updates)`
+       3. `Cancel (discard draft)`
+     - When **only the note** changed:
+       1. `Save note (Recommended)`
+       2. `Cancel (discard draft)`
+     - If `check` found possible secrets, list the `[id=xxxxxx]` items and offer `Remove flagged secrets & re-check (Recommended)`, `Save keeping confirmed secret IDs`, or `Cancel (discard draft)`.
+   - If the user picks the UI's free-text "Other" option to request edits, apply the edits, re-run `check`, and show the buttons again. Only fall back to a plain-text chat prompt if none of the interactive choice tools exists in your host.
 
-6. **Save.** If facts changes were approved, run `save -Facts` first, then `save`. If the user rejected all facts changes, delete the Facts draft file instead.
-   - If `save` reports problems (missing section, over the limit), fix the draft and save again.
-   - If it exits with **POSSIBLE SECRETS** (exit code 2), remove them; run the same save with `-AllowSecrets` only if the user explicitly said to keep them.
+6. **Execute the user's choice.**
+   - **`Save note & facts`:** Run `save -WithFacts` (passing `-Focus`, `-Tool`, `-Slot`/`-Branch`, and `-ExpectedHash "<Note hash>:<Facts hash>"` using the exact values from `info`, including `NONE`). Only **after** it succeeds, if facts archival was approved, append the archived lines to `<factsBase>.facts.archive.md` (strictly in the external handoffs folder, never in the repo).
+   - **`Save note only`:** Immediately delete the **Facts draft** file, then run `save` (passing `-Focus`, `-Tool`, `-Slot`/`-Branch`, and `-ExpectedHash <Note hash>` using the exact value from `info`, including `NONE`).
+   - **`Cancel (discard draft)`:** Immediately delete the temporary **Draft** file (and **Facts draft** file if present) so no stale drafts remain on disk, reply `"Handoff cancelled; temporary draft removed."`, and stop.
+   - If `save` exits with code `2` (**POSSIBLE SECRETS**), show the masked `[id=xxxxxx]` findings and ask via buttons whether to remove them (recommended) or pass `-AllowSecret <id>` ONLY for the specific ID(s) the user confirmed as safe.
+   - If `save` reports a hash mismatch (another chat updated the file concurrently), re-run `info`, read the newer file, merge if needed, and confirm again.
 
-7. Report the saved path(s) in one line each, then output a copy-ready summary of the note (about 300 words).
+7. **Finish concisely.**
+   - Report the saved path(s) in one line each (plus any soft-limit warning).
+   - **Do NOT print a 300-word copy-ready summary automatically.** Only output a copy-ready summary (including the exact `Saved:` timestamp from the saved note header) if the user explicitly asks for one.

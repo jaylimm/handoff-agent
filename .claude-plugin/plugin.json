@@ -1,0 +1,7 @@
+{
+  "name": "handoff-agent",
+  "version": "0.3.0",
+  "description": "Per-project session handoff notes with a worktree-shared project facts file stored outside the repo: /handoff-save, /handoff-edit, /handoff-view, /handoff-resume.",
+  "repository": "https://github.com/jaylimm/handoff-agent",
+  "keywords": ["handoff", "session", "resume", "memory", "claude-code"]
+}
