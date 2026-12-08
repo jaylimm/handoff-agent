@@ -24,7 +24,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill folder>/scripts/hand
 1. Run `info` (pass `-Slot <name>` or `-Branch` if the user asked to resume a specific slot or branch note).
    - **Note exists: no** -> tell the user there is no saved note for this repo (show the path). Run `list` (in case slots exist or the folder was moved/renamed), show the result, ask what to work on, and stop.
    - **Repo match: NO or UNKNOWN** -> don't load it. Tell the user which repo the note belongs to and stop.
-   - **Draft exists: yes** or **Facts draft exists: yes** -> mention there is an unsaved draft from an earlier wrap-up; don't treat it as the saved note or facts.
+   - **Draft exists: yes** or **Facts draft exists: yes** -> mention there is an unsaved draft from an earlier wrap-up (with its `written` time); don't treat it as the saved note or facts. If it says **NEWER than saved note**, warn prominently: `⚠️ The last /handoff-save was never confirmed — the saved note is older than that draft.` (The plain `Draft:` / `Facts draft:` path lines alone do NOT mean a draft exists.)
    - **Auto-draft exists: yes** -> if shown, mention there is a newer pre-compaction safety snapshot (path + timestamp) in case the user wants to inspect unsaved context from it; don't silently treat it as the approved note.
 
 2. Read the file at the **Note** path, and the file at the **Facts** path if it exists. Read nothing else from the handoff folder (no `.prev*.md` backups, no `.facts.archive.md`, no other projects) unless the user asks.
@@ -49,8 +49,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill folder>/scripts/hand
    - Any repo differences from step 3 or newer **Auto-draft** notice from step 1.
 
 5. **Ask to continue via clickable 1-click buttons:**
-   - Immediately invoke your host's interactive choice/button tool (`ask_question` in Antigravity, `AskUserQuestion` in Claude Code, `vscode_askQuestions` in VS Code Copilot, `request_user_input` in Codex, `ask_user` in Copilot CLI; fall back to a plain-text prompt only if none exists):
+   - Immediately invoke your host's interactive choice/button tool, using the first one that exists in your tool list (`ask_question` in Antigravity, `AskUserQuestion` in Claude Code, `vscode_askQuestions` or `ask_user` in VS Code Copilot, `request_user_input` in Codex, `ask_user` in Copilot CLI; search for it first if tools are deferred; fall back to a plain-text prompt only if none exists):
      1. `Continue with Step 1 (Recommended)`
      2. `Run verification check first` *(include this option when an Active Error repro command or fast test/build command is available in the note or facts)*
-     3. `Let me adjust priorities`
+     3. `Review the unsaved draft first` *(include only when a draft is NEWER than the saved note; on pick, show it and offer to save it via `/handoff-save`)*
+     4. `Let me adjust priorities`
    - Wait for the user's selection before changing any code.

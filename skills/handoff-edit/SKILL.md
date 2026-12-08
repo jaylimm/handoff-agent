@@ -42,7 +42,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill folder>/scripts/hand
    - **Legacy note layout** error -> tell the user to run `/handoff-save` once to migrate it, then edit. Stop.
 4. Apply only the requested change in that draft file (unless restoring `-Prev` as-is). If the request is ambiguous (e.g., multiple lines could match), ask which one.
 5. Run `check` (or `check -Facts`, plus `-Slot`/`-Branch` if used) and fix any `NOT SAVABLE` errors. Show what changed (`- removed` / `+ added` lines) plus any warnings (and any masked `[id=xxxxxx]` possible secrets — never print unmasked values).
-   - **Immediately invoke your host's interactive choice/button tool** (`ask_question` in Antigravity, `AskUserQuestion` in Claude Code, `vscode_askQuestions` in VS Code Copilot, `request_user_input` in Codex, `ask_user` in Copilot CLI; fall back to a chat prompt only if none exists) with:
+   - End the preview with: `⚠️ EDIT NOT SAVED YET. Pick an option below. If no buttons appear, reply "save" or "cancel".`
+   - **Immediately invoke your host's interactive choice/button tool**, using the first one that exists in your tool list (`ask_question` in Antigravity, `AskUserQuestion` in Claude Code, `vscode_askQuestions` or `ask_user` in VS Code Copilot, `request_user_input` in Codex, `ask_user` in Copilot CLI; search for it first if tools are deferred; fall back to a chat prompt only if none exists) with:
      1. `Save changes (Recommended)`
      2. `Cancel (discard draft)`
    - If the user picks "Other" to request more edits, apply them, re-run `check`, and show the buttons again.
@@ -51,4 +52,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill folder>/scripts/hand
      - If `save` exits with code `2` (**POSSIBLE SECRETS**), show the masked `[id=xxxxxx]` list and ask via buttons whether to remove them (recommended) or pass `-AllowSecret <id>` ONLY for the specific confirmed ID(s).
      - If `save` reports a hash mismatch (concurrent edit), re-run `info`, inspect the newer file, re-apply, and confirm again.
    - **`Cancel (discard draft)`:** Immediately delete the temporary draft file so no stale draft remains, reply `"Edit cancelled; temporary draft removed."`, and stop.
-7. Report the saved path in one line.
+7. Report the saved path in one line, starting with `✅ Saved`.

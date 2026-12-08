@@ -83,13 +83,15 @@ Exit codes: `0` OK, `1` error / not savable, `2` possible secrets (not saved).
      - **Updating an existing note (> 60 lines):** show a compact `+/-` diff of changed items per section plus a 1-line list of unchanged sections (or show the full draft if most sections changed).
      - **Facts changes (if any):** show `+ added` / `- removed` lines (and any proposed `.facts.archive.md` moves).
      - **Warnings (if any):** show soft-limit warnings and any **POSSIBLE SECRETS** exactly as `check` printed them (`[id=xxxxxx]` and masked text; **never print unmasked secret values**).
-   - **Immediately invoke your host's interactive choice/button tool** so the user confirms with one click:
+     - **End the preview with this exact status line** (always, even when buttons follow, so the user can never mistake the draft for a saved note):
+       `⚠️ DRAFT NOT SAVED YET. Pick an option below. If no buttons appear, reply "save", "save note only", or "cancel".`
+   - **Immediately invoke your host's interactive choice/button tool** so the user confirms with one click. Use the first one that exists in your tool list (tool names differ between hosts and versions):
      - Antigravity: `ask_question`
      - Claude Code: `AskUserQuestion`
-     - VS Code Copilot: `vscode_askQuestions`
+     - VS Code Copilot: `vscode_askQuestions`, or `ask_user` (Copilot SDK / agent hosts)
      - Codex: `request_user_input`
      - Copilot CLI: `ask_user`
-     - *(Always use the button tool here even if a generic guideline skips it for simple yes/no prompts — this is a multi-option confirmation gate before writing files.)*
+     - *(Always use the button tool here even if a generic guideline skips it for simple yes/no prompts — this is a multi-option confirmation gate before writing files. If the tool is deferred/hidden, search for it first.)*
    - Present these exact action options:
      - When **both note and facts** changed:
        1. `Save note & facts (Recommended)`
@@ -99,7 +101,7 @@ Exit codes: `0` OK, `1` error / not savable, `2` possible secrets (not saved).
        1. `Save note (Recommended)`
        2. `Cancel (discard draft)`
      - If `check` found possible secrets, list the `[id=xxxxxx]` items and offer `Remove flagged secrets & re-check (Recommended)`, `Save keeping confirmed secret IDs`, or `Cancel (discard draft)`.
-   - If the user picks the UI's free-text "Other" option to request edits, apply the edits, re-run `check`, and show the buttons again. Only fall back to a plain-text chat prompt if none of the interactive choice tools exists in your host.
+   - If the user picks the UI's free-text "Other" option to request edits, apply the edits, re-run `check`, and show the buttons again. Only fall back to a plain-text chat prompt if none of the interactive choice tools exists in your host; then stop and wait for the user's `save` / `save note only` / `cancel` reply (the status line above tells them what to type).
 
 6. **Execute the user's choice.**
    - **`Save note & facts`:** Run `save -WithFacts` (passing `-Focus`, `-Tool`, `-Slot`/`-Branch`, and `-ExpectedHash "<Note hash>:<Facts hash>"` using the exact values from `info`, including `NONE`). Only **after** it succeeds, if facts archival was approved, append the archived lines to `<factsBase>.facts.archive.md` (strictly in the external handoffs folder, never in the repo).
@@ -109,5 +111,5 @@ Exit codes: `0` OK, `1` error / not savable, `2` possible secrets (not saved).
    - If `save` reports a hash mismatch (another chat updated the file concurrently), re-run `info`, read the newer file, merge if needed, and confirm again.
 
 7. **Finish concisely.**
-   - Report the saved path(s) in one line each (plus any soft-limit warning).
+   - Report the saved path(s) in one line each (plus any soft-limit warning), starting with `✅ Saved` and ending with `Safe to start a new session.`
    - **Do NOT print a 300-word copy-ready summary automatically.** Only output a copy-ready summary (including the exact `Saved:` timestamp from the saved note header) if the user explicitly asks for one.

@@ -778,6 +778,7 @@ Describe 'handoff.ps1 - Concurrency, Backups & AutoDraft' {
             $info1 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
             Assert-Equal $info1.ExitCode 0
             Assert-Match $info1.Output 'Auto-draft exists:\s+yes' 'info should surface Auto-draft exists: yes when newer than saved note'
+            Assert-Match $info1.Output 'Draft exists: yes \(.*written \d{4}-\d{2}-\d{2} \d{2}:\d{2}, NEWER than saved note\)' 'info should flag an unconfirmed draft newer than the saved note'
         } finally {
             Remove-TestSandbox $sb
         }

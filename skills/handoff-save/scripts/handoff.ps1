@@ -1164,7 +1164,13 @@ switch ($Command) {
             "Note exists:  no"
             "Note hash:    NONE"
         }
-        if (Test-Path -LiteralPath $noteDraftPath) { "Draft exists: yes (unsaved draft from an earlier wrap-up)" }
+        if (Test-Path -LiteralPath $noteDraftPath) {
+            $drItem = Get-Item -LiteralPath $noteDraftPath
+            $drNewer = if (Test-Path -LiteralPath $notePath) {
+                if ($drItem.LastWriteTimeUtc -gt (Get-Item -LiteralPath $notePath).LastWriteTimeUtc) { ', NEWER than saved note' } else { ', older than saved note' }
+            } else { '' }
+            "Draft exists: yes (unsaved draft from an earlier wrap-up, written $($drItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))$drNewer)"
+        }
         if (Test-Path -LiteralPath $noteAutoDraftPath) {
             $adItem = Get-Item -LiteralPath $noteAutoDraftPath
             $showAuto = $true
@@ -1191,7 +1197,9 @@ switch ($Command) {
             "Facts hash:   NONE"
         }
         "Facts draft:  $factsDraftPath"
-        if (Test-Path -LiteralPath $factsDraftPath) { "Facts draft exists: yes (unsaved facts draft from an earlier wrap-up)" }
+        if (Test-Path -LiteralPath $factsDraftPath) {
+            "Facts draft exists: yes (unsaved facts draft from an earlier wrap-up, written $((Get-Item -LiteralPath $factsDraftPath).LastWriteTime.ToString('yyyy-MM-dd HH:mm')))"
+        }
     }
 
     'edit' {
