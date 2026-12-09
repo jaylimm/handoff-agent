@@ -19,7 +19,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill folder>/scripts/hand
 
 `<skill folder>` is the folder that contains this `SKILL.md` (in Claude Code: `${CLAUDE_SKILL_DIR}`).
 Commands: `info`, `check`, `edit`, `save`, `changes`, `list`, `view`.
-Key options: `-Facts`, `-WithFacts`, `-Slot <name>`, `-Branch`, `-Focus "<text>"`, `-Tool "<name>"`, `-ExpectedHash <sha256>`, `-AllowSecret <id>` (repeat per confirmed ID; `-AllowSecrets` overrides all).
+Key options: `-Facts`, `-WithFacts`, `-Slot <name>`, `-Branch`, `-Focus "<text>"`, `-Tool "<name>"`, `-ExpectedHash <sha256>`, `-AllowSecret <id>` (repeat per confirmed ID; `-AllowSecrets` overrides all), `-DiscardDraft` (with `edit`), `-SkipAccuracy` (with `check`/`save`).
 Exit codes: `0` OK, `1` error / not savable, `2` possible secrets (not saved).
 
 ## Rules
@@ -68,7 +68,7 @@ Exit codes: `0` OK, `1` error / not savable, `2` possible secrets (not saved).
    - If **Facts** shows an existing file, read it.
    - **Add:** decisions made in this session (with `Why:` and `YYYY-MM-DD` date), new `Don't Do` rules (mark `(temporary)` if conditioned on an upcoming milestone), and build/test/run commands used or discovered.
    - **Remove:** facts reversed or obsolete, including `(temporary)` rules whose condition is now met.
-   - **Compaction / archival near limit:** If the facts file exceeds 140 lines (or would exceed 140 lines after additions), propose compacting superseded entries or moving older low-frequency decisions to `<factsBase>.facts.archive.md` (in the same external handoffs folder, never inside the repo) and include that proposal in step 5.
+   - **Compaction / archival near limit:** If the facts file exceeds 140 lines (or would exceed 140 lines after additions), propose compacting superseded entries or moving older low-frequency decisions to the sibling `.facts.archive.md` file (derive the path by replacing `.facts.md` on the **Facts** path from `info` with `.facts.archive.md` — strictly in the same external handoffs folder, never inside the repo) and include that proposal in step 5.
    - Skip anything already in the facts file. If there is nothing to add, remove, or compact, skip to step 4.
    - Otherwise run `edit -Facts` (creates **Facts draft** from saved facts, or an empty template) and apply only the proposed changes to **Facts draft**. Don't reword or reorder untouched facts unless proposing compaction. Sections: `## Decisions`, `## Don't Do`, `## Environment & Commands`.
 
@@ -82,32 +82,41 @@ Exit codes: `0` OK, `1` error / not savable, `2` possible secrets (not saved).
      - **First save (or short draft <= 60 lines):** show the full note draft.
      - **Updating an existing note (> 60 lines):** show a compact `+/-` diff of changed items per section plus a 1-line list of unchanged sections (or show the full draft if most sections changed).
      - **Facts changes (if any):** show `+ added` / `- removed` lines (and any proposed `.facts.archive.md` moves).
-     - **Warnings (if any):** show soft-limit warnings and any **POSSIBLE SECRETS** exactly as `check` printed them (`[id=xxxxxx]` and masked text; **never print unmasked secret values**).
+     - **Warnings (if any):** show soft-limit warnings, any remaining `Accuracy` warnings from step 4, and any **POSSIBLE SECRETS** exactly as `check` printed them (`[id=xxxxxx]` and masked text; **never print unmasked secret values**).
      - **End the preview with this exact status line** (always, even when buttons follow, so the user can never mistake the draft for a saved note):
-       `⚠️ DRAFT NOT SAVED YET. Pick an option below. If no buttons appear, reply "save", "save note only", or "cancel".`
+       - When both note and facts changed: `⚠️ DRAFT NOT SAVED YET. Pick an option below. If no buttons appear, reply "save", "save note only", or "cancel".`
+       - When only the note changed: `⚠️ DRAFT NOT SAVED YET. Pick an option below. If no buttons appear, reply "save" or "cancel".`
    - **Immediately invoke your host's interactive choice/button tool** so the user confirms with one click. Use the first one that exists in your tool list (tool names differ between hosts and versions):
      - Antigravity: `ask_question`
      - Claude Code: `AskUserQuestion`
-     - VS Code Copilot: `vscode_askQuestions`, or `ask_user` (Copilot SDK / agent hosts)
+     - VS Code Copilot: `vscode_askQuestions` (enable freeform input when supported), or `ask_user` (Copilot SDK / agent hosts)
      - Codex: `request_user_input`
      - Copilot CLI: `ask_user`
      - *(Always use the button tool here even if a generic guideline skips it for simple yes/no prompts — this is a multi-option confirmation gate before writing files. If the tool is deferred/hidden, search for it first.)*
    - Present these exact action options:
-     - When **both note and facts** changed:
+     - **When NO secrets were flagged and both note and facts changed:**
        1. `Save note & facts (Recommended)`
        2. `Save note only (skip facts updates)`
-       3. `Cancel (discard draft)`
-     - When **only the note** changed:
+       3. `Edit draft / request changes`
+       4. `Cancel (discard draft)`
+     - **When NO secrets were flagged and only the note changed:**
        1. `Save note (Recommended)`
-       2. `Cancel (discard draft)`
-     - If `check` found possible secrets, list the `[id=xxxxxx]` items and offer `Remove flagged secrets & re-check (Recommended)`, `Save keeping confirmed secret IDs`, or `Cancel (discard draft)`.
-   - If the user picks the UI's free-text "Other" option to request edits, apply the edits, re-run `check`, and show the buttons again. Only fall back to a plain-text chat prompt if none of the interactive choice tools exists in your host; then stop and wait for the user's `save` / `save note only` / `cancel` reply (the status line above tells them what to type).
+       2. `Edit draft / request changes`
+       3. `Cancel (discard draft)`
+     - **When `check` (or `check -Facts`) flagged POSSIBLE SECRETS (`[id=xxxxxx]`):**
+       1. `Remove flagged secrets & re-check (Recommended)`
+       2. If both note and facts changed: `Save note & facts keeping flagged [id]` AND `Save note only keeping flagged [id]` (if only the note changed: `Save note keeping flagged [id]`). List the exact `[id=xxxxxx]` values in the question; if multiple IDs were flagged and the user wants to keep only some, they can pick `Edit draft / request changes` (or free-text `Other`) to specify which IDs to remove vs keep.
+       3. `Edit draft / request changes`
+       4. `Cancel (discard draft)`
+   - If the user picks `Edit draft / request changes` or the UI's free-text "Other" option, ask what to tweak (if not already provided), update the draft(s), re-run `check` (and `check -Facts` if applicable), and show the buttons again (showing only the updated diff on re-confirm). Only fall back to a plain-text chat prompt if none of the interactive choice tools exists in your host; then stop and wait for the user's reply.
 
 6. **Execute the user's choice.**
-   - **`Save note & facts`:** Run `save -WithFacts` (passing `-Focus`, `-Tool`, `-Slot`/`-Branch`, and `-ExpectedHash "<Note hash>:<Facts hash>"` using the exact values from `info`, including `NONE`). Only **after** it succeeds, if facts archival was approved, append the archived lines to `<factsBase>.facts.archive.md` (strictly in the external handoffs folder, never in the repo).
-   - **`Save note only`:** Immediately delete the **Facts draft** file, then run `save` (passing `-Focus`, `-Tool`, `-Slot`/`-Branch`, and `-ExpectedHash <Note hash>` using the exact value from `info`, including `NONE`).
-   - **`Cancel (discard draft)`:** Immediately delete the temporary **Draft** file (and **Facts draft** file if present) so no stale drafts remain on disk, reply `"Handoff cancelled; temporary draft removed."`, and stop.
-   - If `save` exits with code `2` (**POSSIBLE SECRETS**), show the masked `[id=xxxxxx]` findings and ask via buttons whether to remove them (recommended) or pass `-AllowSecret <id>` ONLY for the specific ID(s) the user confirmed as safe.
+   - **`Save note & facts` (or `Save note & facts keeping flagged [id]`):** Run `save -WithFacts` passing `-Focus`, `-Tool`, `-Slot`/`-Branch`, `-ExpectedHash "<Note hash>:<Facts hash>"` (exact values from `info`, including `NONE`), and `-AllowSecret <id1,id2>` ONLY for the exact `[id=xxxxxx]` finding(s) the user explicitly confirmed in step 5 (zero extra exit-2 prompt). Only **after** `save -WithFacts` succeeds, if facts archival was approved, verify the archived lines contain no passwords/tokens/secrets and append them to the `.facts.archive.md` file (derived by replacing `.facts.md` on the **Facts** path with `.facts.archive.md`, strictly outside the repo).
+   - **`Save note only` (or `Save note only keeping flagged [id]`):** First discard the unused facts draft via `edit -DiscardDraft -Facts`, then run `save` passing `-Focus`, `-Tool`, `-Slot`/`-Branch`, `-ExpectedHash <Note hash>` (exact value from `info`, including `NONE`), and `-AllowSecret <id1,id2>` ONLY for the exact ID(s) confirmed in step 5.
+   - **`Save note` (or `Save note keeping flagged [id]`):** Run `save` passing `-Focus`, `-Tool`, `-Slot`/`-Branch`, `-ExpectedHash <Note hash>` (exact value from `info`, including `NONE`), and `-AllowSecret <id1,id2>` ONLY for the exact ID(s) confirmed in step 5.
+   - **`Remove flagged secrets & re-check`:** Remove/redact the flagged secret(s) from the draft(s), re-run `check` (and `check -Facts` if present), and return to step 5.
+   - **`Cancel (discard draft)`:** Run `edit -DiscardDraft` (adding `-WithFacts` if a facts draft was also written, plus `-Slot`/`-Branch` if used) so the helper script removes the temporary draft file(s) cleanly without ad-hoc shell deletion outside the workspace. Reply `"Handoff cancelled; temporary draft removed."` and stop.
+   - If `save` still exits with code `2` (**POSSIBLE SECRETS** — e.g. a newly introduced or header finding), show the masked `[id=xxxxxx]` findings and ask via buttons whether to remove them (recommended) or pass `-AllowSecret <id>` ONLY for the specific ID(s) the user confirms as safe.
    - If `save` reports a hash mismatch (another chat updated the file concurrently), re-run `info`, read the newer file, merge if needed, and confirm again.
 
 7. **Finish concisely.**

@@ -12,9 +12,9 @@ You manage per-project session handoff notes. Each project has a session note (r
 
 Because the bundled skills use `disable-model-invocation: true`, **read the matching `SKILL.md` file directly** from the installed skills folder (for example `%USERPROFILE%\.agents\skills\handoff-*\SKILL.md` or this plugin's `skills\handoff-*\SKILL.md`) and follow its steps using its bundled `<skill folder>/scripts/handoff.ps1` script:
 
-- **Wrap up / save the note** -> read and follow `handoff-save/SKILL.md` (supports optional focus, `-Slot`/`-Branch`, facts diff, and clickable Save/Cancel buttons via `vscode_askQuestions` or `ask_user`, whichever your tool list has).
-- **Add / remove / fix something or restore previous backup** -> read and follow `handoff-edit/SKILL.md` (`edit -Prev` restores `.prev.1.md`).
-- **Resume / continue / pick up** -> read and follow `handoff-resume/SKILL.md` (after summarizing, the user can click **Continue in Agent**).
+- **Wrap up / save the note** -> read and follow `handoff-save/SKILL.md` (supports optional focus, `-Slot`/`-Branch`, facts diff, clickable Save/Cancel buttons via `vscode_askQuestions` or `ask_user`, and clean `edit -DiscardDraft` cancellation).
+- **Add / remove / fix something or restore previous backup** -> read and follow `handoff-edit/SKILL.md` (`edit -Prev` restores `.prev.1.md`, `-SkipAccuracy` keeps targeted edits clean, `edit -DiscardDraft` cancels cleanly).
+- **Resume / continue / pick up** -> read and follow `handoff-resume/SKILL.md` (checks for unconfirmed drafts before stopping on missing notes; never overwrites an unsaved draft via `/handoff-save`; after resuming, the user can click **Continue in Agent** to hand off to the default coding agent).
 - **View / show / read the note or facts** -> read and follow `handoff-view/SKILL.md`.
 - **List or find notes** -> run `handoff-save/scripts/handoff.ps1 list`.
 - **Delete a note** -> run `info` (or `list`), show the exact note path (plus any matching `.prev*.md`, `.draft.md`, `.auto-draft.md`, and `.facts.md` paths), and confirm with the user via `vscode_askQuestions` / `ask_user` (or chat confirmation) before deleting. When deleting a note, also remove its matching `.prev*.md`, `.draft.md`, and `.auto-draft.md` files; **never** delete `.facts.md` or `.facts.archive.md` unless the user explicitly confirms deleting project facts too.

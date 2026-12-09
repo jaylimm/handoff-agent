@@ -29,7 +29,12 @@
 .PARAMETER WithHooks
     Opt in to lifecycle hooks: enables hooks.json in the Antigravity plugin bundle (0-token SessionStart UI reminder)
     and wires a PreCompact safety-snapshot hook in %USERPROFILE%\.claude\settings.json. Once wired, later updates
-    without -WithHooks keep the Claude hook working; run -Uninstall to remove it.
+    without -WithHooks keep hooks enabled; pass -WithoutHooks to disable them or -Uninstall to remove everything.
+
+.PARAMETER WithoutHooks
+    Disable previously enabled lifecycle hooks (sets Antigravity hooks.json enabled=false and unwires Claude Code
+    settings.json hooks) while keeping skills, agents, and the Antigravity plugin bundle installed. Cannot be combined
+    with -WithHooks.
 
 .PARAMETER Doctor
     Run read-only diagnostics checking PowerShell, git, HANDOFF_DIR, detected tools, installed files, hook status,
@@ -51,10 +56,14 @@ param(
     [switch]$Uninstall,
     [string[]]$Tools,
     [switch]$WithHooks,
+    [switch]$WithoutHooks,
     [switch]$Doctor
 )
 
 $ErrorActionPreference = 'Stop'
+if ($WithHooks -and $WithoutHooks) {
+    throw 'Cannot combine -WithHooks and -WithoutHooks.'
+}
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $repo = $PSScriptRoot
 $home_ = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
@@ -108,7 +117,14 @@ $allToolNames = @('VS Code', 'VS Code Insiders', 'Copilot CLI', 'Codex', 'Claude
 $detected = [ordered]@{
     'VS Code'          = Test-Tool @(if ($appData) { Join-Path $appData 'Code' }) @()
     'VS Code Insiders' = Test-Tool @(if ($appData) { Join-Path $appData 'Code - Insiders' }) @()
-    'Copilot CLI'      = Test-Tool @((Join-Path $home_ '.copilot')) @('copilot')
+    # Never check bare ~/.copilot: handoff.ps1 creates ~/.copilot/handoffs for every tool.
+    'Copilot CLI'      = Test-Tool @(
+        (Join-Path $home_ '.copilot\config.json'),
+        (Join-Path $home_ '.copilot\lsp-config.json'),
+        (Join-Path $home_ '.copilot\mcp-config.json'),
+        (Join-Path $home_ '.copilot\logs'),
+        (Join-Path $home_ '.copilot\command-history-state.json')
+    ) @('copilot')
     'Codex'            = Test-Tool @((Join-Path $home_ '.codex')) @('codex')
     'Claude Code'      = Test-Tool @((Join-Path $home_ '.claude')) @('claude')
     # Require Antigravity-specific folders so a Gemini CLI-only ~/.gemini folder is not misdetected.
@@ -348,9 +364,32 @@ function Update-ClaudeSettingsHooks {
     return $false
 }
 
+function Test-DirectoryWritable([string]$Dir) {
+    $probeDir = $Dir
+    while ($probeDir -and -not (Test-Path -LiteralPath $probeDir -PathType Container)) {
+        $parent = Split-Path -Path $probeDir -Parent
+        if ($parent -eq $probeDir) { $probeDir = $null; break }
+        $probeDir = $parent
+    }
+    if (-not $probeDir) { return $false }
+    $probeFile = Join-Path $probeDir (".handoff-doctor-$PID-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp')
+    try {
+        $fs = [IO.File]::Open($probeFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $fs.Dispose()
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if (Test-Path -LiteralPath $probeFile) {
+            Remove-Item -LiteralPath $probeFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Invoke-Doctor {
     $warnings = 0
     $coreHash = Get-FileSha256 $coreScriptSource
+    $hookHash = Get-FileSha256 $hookScriptSource
 
     Write-Host '=== handoff-agent Doctor ==='
     Write-Host "PowerShell:   $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
@@ -373,12 +412,32 @@ function Invoke-Doctor {
         $warnings++
     }
 
+    $handoffWritable = Test-DirectoryWritable $handoffDir
     if (Test-Path -LiteralPath $handoffDir) {
         $noteFiles = @(Get-ChildItem -LiteralPath $handoffDir -Filter '*.md' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '\.(prev(\.\d+)?|draft|auto-draft|facts|facts\.archive)\.md$' })
         $factFiles = @(Get-ChildItem -LiteralPath $handoffDir -Filter '*.facts.md' -ErrorAction SilentlyContinue)
-        Write-Host "Handoff dir:  $handoffDir (exists; $($noteFiles.Count) note(s), $($factFiles.Count) facts file(s))"
+        $writeNote = if ($handoffWritable) { 'writable' } else { 'WARNING: NOT WRITABLE' }
+        if (-not $handoffWritable) { $warnings++ }
+        Write-Host "Handoff dir:  $handoffDir (exists, $writeNote; $($noteFiles.Count) note(s), $($factFiles.Count) facts file(s))"
     } else {
-        Write-Host "Handoff dir:  $handoffDir (will be created on first save)"
+        $writeNote = if ($handoffWritable) { 'parent writable; will be created on first save' } else { 'WARNING: parent directory is NOT WRITABLE' }
+        if (-not $handoffWritable) { $warnings++ }
+        Write-Host "Handoff dir:  $handoffDir ($writeNote)"
+    }
+
+    # In-repo 4-way handoff.ps1 byte parity check
+    $repoDrift = @()
+    foreach ($s in $skills) {
+        $repoCopy = Join-Path $s.FullName 'scripts\handoff.ps1'
+        if (-not (Test-Path -LiteralPath $repoCopy) -or (Get-FileSha256 $repoCopy) -ne $coreHash) {
+            $repoDrift += $s.Name
+        }
+    }
+    if ($repoDrift.Count -gt 0) {
+        Write-Host "Repo scripts: WARNING: skills/*/scripts/handoff.ps1 copies differ from handoff-save ($($repoDrift -join ', '))"
+        $warnings++
+    } else {
+        Write-Host "Repo scripts: OK ($($skills.Count)/$($skills.Count) in-repo handoff.ps1 copies identical)"
     }
 
     Write-Host ''
@@ -407,7 +466,24 @@ function Invoke-Doctor {
         Write-Host "  $agentsSkillsDir : not installed"
     }
 
-    # 2. Claude Code
+    # 2. Claude Code (always inspect settings.json for dangling hooks even if skills are absent)
+    $claudeHasStart = $false
+    $claudeHasCompact = $false
+    $claudeSettingsUnreadable = $false
+    if (Test-Path -LiteralPath $claudeSettingsPath) {
+        try {
+            $cs = [IO.File]::ReadAllText($claudeSettingsPath, $Utf8NoBom) | ConvertFrom-Json
+            foreach ($g in @(Get-JsonMember (Get-JsonMember $cs 'hooks') 'SessionStart')) {
+                if (Test-IsHandoffHookGroup $g) { $claudeHasStart = $true }
+            }
+            foreach ($g in @(Get-JsonMember (Get-JsonMember $cs 'hooks') 'PreCompact')) {
+                if (Test-IsHandoffHookGroup $g) { $claudeHasCompact = $true }
+            }
+        } catch {
+            $claudeSettingsUnreadable = $true
+        }
+    }
+
     $claudeInstalled = @($skills | Where-Object { Test-Path -LiteralPath (Join-Path $claudeSkillsDir $_.Name) })
     if ($claudeInstalled.Count -gt 0) {
         $stale = @()
@@ -416,28 +492,35 @@ function Invoke-Doctor {
             if (-not (Test-Path -LiteralPath $sp) -or (Get-FileSha256 $sp) -ne $coreHash) { $stale += $s.Name }
         }
         $hookState = 'hooks off'
-        if (Test-Path -LiteralPath $claudeSettingsPath) {
-            try {
-                $cs = [IO.File]::ReadAllText($claudeSettingsPath, $Utf8NoBom) | ConvertFrom-Json
-                $hasStart = $false; $hasCompact = $false
-                if ($cs.hooks -and $cs.hooks.SessionStart) {
-                    foreach ($g in @($cs.hooks.SessionStart)) { if (Test-IsHandoffHookGroup $g) { $hasStart = $true } }
+        if ($claudeSettingsUnreadable) {
+            $hookState = 'WARNING: unreadable settings.json'
+            $warnings++
+        } else {
+            if ($claudeHasCompact) {
+                $hookState = 'PreCompact hook wired'
+                if (-not (Test-Path -LiteralPath $claudeHookDest)) {
+                    $hookState += ' [WARNING: missing installed handoff-hook.ps1 - re-run install.ps1 -WithHooks]'
+                    $warnings++
+                } elseif ($hookHash -and (Get-FileSha256 $claudeHookDest) -ne $hookHash) {
+                    $hookState += ' [WARNING: outdated installed handoff-hook.ps1 - re-run install.ps1]'
+                    $warnings++
                 }
-                if ($cs.hooks -and $cs.hooks.PreCompact) {
-                    foreach ($g in @($cs.hooks.PreCompact)) { if (Test-IsHandoffHookGroup $g) { $hasCompact = $true } }
-                }
-                if ($hasCompact) { $hookState = 'PreCompact hook wired' }
-                if ($hasStart) { $hookState += ' [WARNING: legacy SessionStart hook present; re-run install to remove it]'; $warnings++ }
-            } catch {
-                $hookState = 'WARNING: unreadable settings.json'
-                $warnings++
             }
+            if ($claudeHasStart) { $hookState += ' [WARNING: legacy SessionStart hook present; re-run install to remove it]'; $warnings++ }
         }
         $status = "$($claudeInstalled.Count)/$($skills.Count) skills ($hookState)"
         if ($stale.Count -gt 0) { $status += " [WARNING: outdated/missing script in $($stale -join ', ')]"; $warnings++ }
         Write-Host "  $claudeSkillsDir : $status"
     } else {
-        Write-Host "  $claudeSkillsDir : not installed"
+        $danglingNote = ''
+        if ($claudeSettingsUnreadable) {
+            $danglingNote = " [WARNING: unreadable $claudeSettingsPath]"
+            $warnings++
+        } elseif ($claudeHasCompact -or $claudeHasStart) {
+            $danglingNote = " [WARNING: dangling handoff-hook.ps1 entry in $claudeSettingsPath while Claude skills are not installed - run install.ps1 -Uninstall -Tools 'Claude Code']"
+            $warnings++
+        }
+        Write-Host "  $claudeSkillsDir : not installed$danglingNote"
     }
 
     # 3. Antigravity plugin bundle
@@ -461,7 +544,16 @@ function Invoke-Doctor {
             $sp = Join-Path (Join-Path (Join-Path $agyPluginDir 'skills') $s.Name) 'scripts\handoff.ps1'
             if (-not (Test-Path -LiteralPath $sp) -or (Get-FileSha256 $sp) -ne $coreHash) { $staleAgy += $s.Name }
         }
-        $status = "plugin v$pVer ($($agySkills.Count)/$($skills.Count) skills, hooks enabled=$hEnabled)"
+        $agyHookInstalled = Join-Path $agyPluginDir 'scripts\handoff-hook.ps1'
+        $hookCheck = ''
+        if (-not (Test-Path -LiteralPath $agyHookInstalled)) {
+            $hookCheck = ' [WARNING: missing bundled scripts\handoff-hook.ps1 - re-run install.ps1]'
+            $warnings++
+        } elseif ($hookHash -and (Get-FileSha256 $agyHookInstalled) -ne $hookHash) {
+            $hookCheck = ' [WARNING: outdated bundled scripts\handoff-hook.ps1 - re-run install.ps1]'
+            $warnings++
+        }
+        $status = "plugin v$pVer ($($agySkills.Count)/$($skills.Count) skills, hooks enabled=$hEnabled)$hookCheck"
         if ($staleAgy.Count -gt 0) { $status += " [WARNING: outdated/missing script in $($staleAgy -join ', ')]"; $warnings++ }
         Write-Host "  $agyPluginDir : $status"
     } else {
@@ -538,8 +630,15 @@ if ($Uninstall -or $sharedActive.Count -gt 0) {
 # 2. Shared skills folder (~/.agents/skills) for VS Code, VS Code Insiders, Copilot CLI, Codex
 if ($Uninstall) {
     if ($sharedActive.Count -gt 0) {
-        $n = Remove-SkillsInDir $agentsSkillsDir 'Uninstall handoff skill'
-        if ($n) { Write-Host "Removed $n skill folder(s) from $agentsSkillsDir"; $done++ }
+        $otherShared = if ($requestedTools.Count -gt 0) {
+            @($sharedGroupTools | Where-Object { -not $activeTools[$_] -and $detected[$_] })
+        } else { @() }
+        if ($otherShared.Count -gt 0) {
+            Write-Host "Kept $agentsSkillsDir (still needed by $($otherShared -join ', '); run -Uninstall without -Tools or include those tools to remove shared skills)"
+        } else {
+            $n = Remove-SkillsInDir $agentsSkillsDir 'Uninstall handoff skill'
+            if ($n) { Write-Host "Removed $n skill folder(s) from $agentsSkillsDir"; $done++ }
+        }
     }
 } elseif ($sharedActive.Count -gt 0) {
     if ($PSCmdlet.ShouldProcess($agentsSkillsDir, "Install $($skills.Count) standalone handoff skills [for $($sharedActive -join ', ')]")) {
@@ -573,7 +672,7 @@ if ($Uninstall) {
             }
         } catch { Write-Verbose "Could not read $claudeSettingsPath; treating hooks as not wired ($_)" }
     }
-    $wireClaudeHooks = $WithHooks -or $claudeHooksWired
+    $wireClaudeHooks = if ($WithoutHooks) { $false } else { $WithHooks -or $claudeHooksWired }
     if ($PSCmdlet.ShouldProcess($claudeSkillsDir, "Install $($skills.Count) standalone handoff skills [for Claude Code]")) {
         Install-SkillSetRaw $claudeSkillsDir
         # Re-copy the hook script when hooks are (or were) wired; Install-SkillSetRaw replaces the skill folder.
@@ -586,6 +685,10 @@ if ($Uninstall) {
     if ($wireClaudeHooks) {
         if (Update-ClaudeSettingsHooks -SettingsPath $claudeSettingsPath -HookScriptPath $claudeHookDest -InstallMode $true) {
             Write-Host "Wired PreCompact hook in $claudeSettingsPath"
+        }
+    } elseif ($WithoutHooks) {
+        if (Update-ClaudeSettingsHooks -SettingsPath $claudeSettingsPath -HookScriptPath $claudeHookDest -InstallMode $false) {
+            Write-Host "Unwired handoff hooks from $claudeSettingsPath"
         }
     }
     $done++
@@ -651,7 +754,7 @@ if ($Uninstall) {
             $agyHooksWasEnabled = [bool](Get-JsonMember (Get-JsonMember $prevHooks 'handoff-session-reminder') 'enabled')
         } catch { Write-Verbose "Could not read $agyHooksJsonPath; treating hooks as disabled ($_)" }
     }
-    $agyHooksOn = $WithHooks -or $agyHooksWasEnabled
+    $agyHooksOn = if ($WithoutHooks) { $false } else { $WithHooks -or $agyHooksWasEnabled }
     $hookLabel = if ($agyHooksOn) { 'hooks enabled' } else { 'hooks disabled' }
     if ($PSCmdlet.ShouldProcess($agyPluginDir, "Install Antigravity plugin bundle ($hookLabel)")) {
         $null = Remove-Installed $agyPluginDir

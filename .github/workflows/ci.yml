@@ -9,6 +9,7 @@ jobs:
   lint:
     name: PSScriptAnalyzer
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -18,14 +19,16 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
-            Install-Module PSScriptAnalyzer -Scope CurrentUser -Force -SkipPublisherCheck
+            Install-Module PSScriptAnalyzer -Repository PSGallery -Scope CurrentUser -Force -SkipPublisherCheck
           }
           $issues = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1)
           $issues | Format-Table RuleName, Severity, ScriptName, Line, Message -AutoSize -Wrap
           if ($issues.Count -gt 0) { Write-Error "$($issues.Count) PSScriptAnalyzer issue(s) found."; exit 1 }
+
   test-windows:
     name: Pester Tests (PS 5.1 & PS 7)
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -36,13 +39,19 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Write-Host "PowerShell: $($PSVersionTable.PSVersion)"
           if (-not (Get-Module -ListAvailable Pester | Where-Object { $_.Version -ge [version]'5.5.0' -and $_.Version.Major -eq 5 })) {
-            Install-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
+            Install-Module Pester -Repository PSGallery -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
           }
           Import-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99
           Write-Host "Pester: $((Get-Module Pester).Version)"
-          $res = Invoke-Pester -Path ./tests -PassThru
-          Write-Host "PS 5.1 Results: Passed=$($res.PassedCount) Failed=$($res.FailedCount) Total=$($res.TotalCount)"
-          if ($res.FailedCount -gt 0 -or $res.PassedCount -eq 0) {
+          $cfg = New-PesterConfiguration
+          $cfg.Run.Path = './tests'
+          $cfg.Run.PassThru = $true
+          $cfg.TestRegistry.Enabled = $false
+          $cfg.Output.Verbosity = 'Detailed'
+          $res = Invoke-Pester -Configuration $cfg
+          $failedContainers = @($res.Containers | Where-Object { $_.Result -eq 'Failed' })
+          Write-Host "PS 5.1 Results: Passed=$($res.PassedCount) Failed=$($res.FailedCount) Skipped=$($res.SkippedCount) Total=$($res.TotalCount) FailedContainers=$($failedContainers.Count)"
+          if ($res.FailedCount -gt 0 -or $res.PassedCount -eq 0 -or $failedContainers.Count -gt 0) {
             exit 1
           }
 
@@ -52,12 +61,18 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Write-Host "PowerShell: $($PSVersionTable.PSVersion)"
           if (-not (Get-Module -ListAvailable Pester | Where-Object { $_.Version -ge [version]'5.5.0' -and $_.Version.Major -eq 5 })) {
-            Install-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
+            Install-Module Pester -Repository PSGallery -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
           }
           Import-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99
           Write-Host "Pester: $((Get-Module Pester).Version)"
-          $res = Invoke-Pester -Path ./tests -PassThru
-          Write-Host "PS 7 Results: Passed=$($res.PassedCount) Failed=$($res.FailedCount) Total=$($res.TotalCount)"
-          if ($res.FailedCount -gt 0 -or $res.PassedCount -eq 0) {
+          $cfg = New-PesterConfiguration
+          $cfg.Run.Path = './tests'
+          $cfg.Run.PassThru = $true
+          $cfg.TestRegistry.Enabled = $false
+          $cfg.Output.Verbosity = 'Detailed'
+          $res = Invoke-Pester -Configuration $cfg
+          $failedContainers = @($res.Containers | Where-Object { $_.Result -eq 'Failed' })
+          Write-Host "PS 7 Results: Passed=$($res.PassedCount) Failed=$($res.FailedCount) Skipped=$($res.SkippedCount) Total=$($res.TotalCount) FailedContainers=$($failedContainers.Count)"
+          if ($res.FailedCount -gt 0 -or $res.PassedCount -eq 0 -or $failedContainers.Count -gt 0) {
             exit 1
           }

@@ -127,6 +127,67 @@ function Invoke-PowerShellScript {
     return Invoke-Process -FilePath $PowerShellExe -ArgumentList $fullArgs -WorkingDirectory $WorkingDirectory -Environment $Environment -StdinText $StdinText
 }
 
+function Invoke-CmdRaw {
+    param(
+        [Parameter(Mandatory = $true)][string]$RawCommand,
+        [string]$WorkingDirectory = (Get-Location).Path,
+        [hashtable]$Environment = @{},
+        [AllowNull()][string]$StdinText = $null
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'cmd.exe'
+    $psi.Arguments = "/c $RawCommand"
+    $psi.WorkingDirectory = $WorkingDirectory
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = ($null -ne $StdinText)
+    $utf8 = Get-Utf8NoBom
+    $psi.StandardOutputEncoding = $utf8
+    $psi.StandardErrorEncoding = $utf8
+    $psi.CreateNoWindow = $true
+
+    foreach ($k in $Environment.Keys) {
+        if ($null -eq $Environment[$k]) {
+            if ($psi.EnvironmentVariables.ContainsKey($k)) {
+                $psi.EnvironmentVariables.Remove($k)
+            }
+        } else {
+            $psi.EnvironmentVariables[$k] = [string]$Environment[$k]
+        }
+    }
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        $null = $proc.Start()
+        if ($null -ne $StdinText) {
+            $stdinBytes = $utf8.GetBytes($StdinText)
+            $proc.StandardInput.BaseStream.Write($stdinBytes, 0, $stdinBytes.Length)
+            $proc.StandardInput.BaseStream.Flush()
+            $proc.StandardInput.Close()
+        }
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $stdout = $outTask.Result
+        $stderr = $errTask.Result
+        $combined = if ($stderr) {
+            if ($stdout) { "$stdout`n$stderr" } else { $stderr }
+        } else {
+            $stdout
+        }
+        return [pscustomobject]@{
+            ExitCode = $proc.ExitCode
+            StdOut   = $stdout
+            StdErr   = $stderr
+            Output   = $combined
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
 function New-SandboxEnv {
     param(
         [Parameter(Mandatory = $true)]$Sandbox,

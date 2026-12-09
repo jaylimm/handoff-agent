@@ -164,6 +164,63 @@ Describe 'handoff.ps1 - Security & Secrets' {
             Remove-TestSandbox $sb
         }
     }
+
+    It 'redacts @-in-password, empty-username URLs, query-string tokens, and Private key header markers; catches my_prod_pass_2026 without false-flagging prose' {
+        $sb = New-TestSandbox
+        try {
+            # 1) Password containing '@' in remote URL
+            Initialize-TestGitRepo -Sandbox $sb -RemoteUrl 'https://user:p@ssword@github.com/org/repo.git'
+            $i1 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            Assert-Equal $i1.ExitCode 0 "info failed: $($i1.Output)"
+            Assert-NotContains $i1.Output 'p@ssword' 'info leaked @-in-password'
+            Assert-NotContains $i1.Output 'ssword@' 'info split remote URL on first @'
+            Assert-Match $i1.Output 'https://\*\*\*@github\.com/org/repo\.git'
+
+            # 2) Query-string token in remote URL
+            $qTok = 'glpat-' + 'SecretQueryToken123456'
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('remote', 'set-url', 'origin', "https://git.corp.internal/org/repo.git?private_token=$qTok") -Sandbox $sb
+            $i2 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            Assert-Equal $i2.ExitCode 0
+            Assert-NotContains $i2.Output 'SecretQueryToken123456' 'info leaked query-string token'
+
+            # 3) Empty-username URL in remote AND inside draft
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('remote', 'set-url', 'origin', 'redis://:s3cr3tpass@127.0.0.1:6379') -Sandbox $sb
+            $i3 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            Assert-Equal $i3.ExitCode 0
+            Assert-NotContains $i3.Output 's3cr3tpass' 'info leaked empty-username URL password'
+
+            $draftPath = Get-InfoField -Output $i3.Output -Label 'Draft'
+            $notePath = Get-InfoField -Output $i3.Output -Label 'Note'
+
+            foreach ($secretLine in @(
+                '- Cache URL: redis://:s3cr3tpass@127.0.0.1:6379',
+                '- Env: DB_PASSWORD=my_prod_pass_2026',
+                '- Header: Bearer my_live_token_123456'
+            )) {
+                Write-Utf8NoBom -Path $draftPath -Content (New-ValidNoteDraft -Verified $secretLine)
+                $blocked = Invoke-Handoff -Sandbox $sb -Arguments @('save')
+                Assert-Equal $blocked.ExitCode 2 "Expected exit 2 for '$secretLine', got $($blocked.ExitCode): $($blocked.Output)"
+            }
+
+            # 4) Ordinary prose must NOT false-positive
+            $safeProse = @(
+                '- Auth token: authentication',
+                '- Middleware: Bearer authentication_middleware'
+            ) -join "`n"
+            Write-Utf8NoBom -Path $draftPath -Content (New-ValidNoteDraft -Verified $safeProse)
+            $chkSafe = Invoke-Handoff -Sandbox $sb -Arguments @('check')
+            Assert-Equal $chkSafe.ExitCode 0 "check failed on safe prose: $($chkSafe.Output)"
+            Assert-Match $chkSafe.Output 'Secrets:\s+none found'
+
+            # 5) Private key PEM header in -Focus is redacted from auto-generated header
+            $pem = '-----BEGIN RSA ' + 'PRIVATE KEY-----'
+            $savePem = Invoke-Handoff -Sandbox $sb -Arguments @('save', '-Focus', "audit $pem handling")
+            Assert-Equal $savePem.ExitCode 0 "save with PEM in focus failed: $($savePem.Output)"
+            Assert-NotContains (Read-Utf8Text -Path $notePath) $pem 'Header must redact Private key marker'
+        } finally {
+            Remove-TestSandbox $sb
+        }
+    }
 }
 
 Describe 'handoff.ps1 - Git Drift, Worktrees, Slots & Encoding' {
@@ -317,7 +374,12 @@ Describe 'handoff.ps1 - Git Drift, Worktrees, Slots & Encoding' {
             $wtInfo = Invoke-Handoff -Sandbox $sb -Arguments @('info') -WorkingDirectory $wtDir
             Assert-Equal $wtInfo.ExitCode 0 "worktree info failed: $($wtInfo.Output)"
             Assert-FileExists $expectedCanonicalFacts 'Expected legacy worktree facts to auto-migrate to canonical path'
+            Assert-FileNotExists $legacyWtFacts 'Old worktree-local facts should be removed after migration so list has no zombie entry'
             Assert-Contains $wtInfo.Output $expectedCanonicalFacts 'Worktree info should point to canonical facts path'
+
+            $listAfterMig = Invoke-Handoff -Sandbox $sb -Arguments @('list') -WorkingDirectory $wtDir
+            Assert-Equal $listAfterMig.ExitCode 0
+            Assert-NotContains $listAfterMig.Output (Split-Path -Leaf $legacyWtFacts) 'Migrated worktree facts must not leave zombie entry in list'
 
             $wtView = Invoke-Handoff -Sandbox $sb -Arguments @('view', '-Facts') -WorkingDirectory $wtDir
             Assert-Equal $wtView.ExitCode 0 "worktree view -Facts failed: $($wtView.Output)"
@@ -469,7 +531,7 @@ Describe 'handoff.ps1 - Git Drift, Worktrees, Slots & Encoding' {
         }
     }
 
-    It 'protects literal end-of-auto-header marker, tightens Test-Draft linting, exposes forwarders, and never pollutes the target repo' {
+    It 'protects literal end-of-auto-header marker, tightens Test-Draft linting, runs standalone skill scripts, and never pollutes the target repo' {
         $sb = New-TestSandbox
         try {
             Initialize-TestGitRepo -Sandbox $sb
@@ -522,14 +584,14 @@ Describe 'handoff.ps1 - Git Drift, Worktrees, Slots & Encoding' {
                 Assert-NotEqual $badRes.ExitCode 0 "Command '$badCmd' should not exist in handoff.ps1"
             }
 
-            # 6) Forwarder scripts in sibling skills work identically
+            # 6) Standalone scripts in sibling skills work identically
             $repoRoot = Get-HandoffRepoRoot
             foreach ($skill in @('handoff-edit', 'handoff-view', 'handoff-resume')) {
-                $fwd = Join-Path $repoRoot "skills\$skill\scripts\handoff.ps1"
-                Assert-FileExists $fwd "Missing forwarder script for $skill"
-                $fwdRes = Invoke-Handoff -Sandbox $sb -Arguments @('info') -ScriptPath $fwd
-                Assert-Equal $fwdRes.ExitCode 0 "Forwarder $skill failed: $($fwdRes.Output)"
-                Assert-Match $fwdRes.Output 'Repo match:\s+yes'
+                $siblingScript = Join-Path $repoRoot "skills\$skill\scripts\handoff.ps1"
+                Assert-FileExists $siblingScript "Missing script for $skill"
+                $sibRes = Invoke-Handoff -Sandbox $sb -Arguments @('info') -ScriptPath $siblingScript
+                Assert-Equal $sibRes.ExitCode 0 "Sibling script $skill failed: $($sibRes.Output)"
+                Assert-Match $sibRes.Output 'Repo match:\s+yes'
             }
 
             # 7) Zero repo pollution invariant
@@ -538,6 +600,96 @@ Describe 'handoff.ps1 - Git Drift, Worktrees, Slots & Encoding' {
             Assert-FileNotExists (Join-Path $sb.RepoDir 'agent.md')
             Assert-FileNotExists (Join-Path $sb.RepoDir 'AGENTS.md')
             Assert-FileNotExists (Join-Path $sb.RepoDir 'CLAUDE.md')
+        } finally {
+            Remove-TestSandbox $sb
+        }
+    }
+
+    It 'handles folder names with --, dotted branch slots, reserved-suffix slot rejection, and strictly read-only view' {
+        $sb = New-TestSandbox -RepoName 'my--app'
+        try {
+            Initialize-TestGitRepo -Sandbox $sb -Branch 'feat/v0.3.0'
+
+            # 1) Unslotted note in a repo folder containing "--" must NOT be labeled as a slot in list
+            $i0 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            $draft = Get-InfoField -Output $i0.Output -Label 'Draft'
+            $note = Get-InfoField -Output $i0.Output -Label 'Note'
+            $factsDraft = Get-InfoField -Output $i0.Output -Label 'Facts draft'
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft -Objective '- Goal: default note in my--app')
+            Write-Utf8NoBom -Path $factsDraft -Content (New-ValidFactsDraft)
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save', '-WithFacts')).ExitCode 0
+
+            $list1 = Invoke-Handoff -Sandbox $sb -Arguments @('list')
+            Assert-Equal $list1.ExitCode 0
+            Assert-NotContains $list1.Output '[slot:' "Unslotted note in my--app was misparsed as a slot:`n$($list1.Output)"
+
+            # 2) Dotted branch slot (feat/v0.3.0) works across info, save, view, and list
+            $iBr = Invoke-Handoff -Sandbox $sb -Arguments @('info', '-Branch')
+            Assert-Equal $iBr.ExitCode 0 "info -Branch on feat/v0.3.0 failed: $($iBr.Output)"
+            $brDraft = Get-InfoField -Output $iBr.Output -Label 'Draft'
+            $brNote = Get-InfoField -Output $iBr.Output -Label 'Note'
+            Write-Utf8NoBom -Path $brDraft -Content (New-ValidNoteDraft -Objective '- Goal: dotted branch slot')
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save', '-Branch')).ExitCode 0
+            Assert-Contains (Invoke-Handoff -Sandbox $sb -Arguments @('view', '-Branch')).Output 'dotted branch slot'
+
+            $list2 = Invoke-Handoff -Sandbox $sb -Arguments @('list')
+            Assert-Equal $list2.ExitCode 0
+            Assert-Contains $list2.Output (Split-Path -Leaf $brNote)
+            Assert-Match $list2.Output '\[slot:[^\]]*0\.3\.0[^\]]*\].*\+facts' "Dotted branch slot missing slot/+facts label:`n$($list2.Output)"
+
+            # 3) Reserved-suffix slots are rejected
+            foreach ($badSlot in @('auth.facts', 'auth.draft', 'auth.prev.1', 'auth.auto-draft')) {
+                $badRes = Invoke-Handoff -Sandbox $sb -Arguments @('info', '-Slot', $badSlot)
+                Assert-NotEqual $badRes.ExitCode 0 "Reserved-suffix slot '$badSlot' should be rejected"
+            }
+
+            # 4) view and list must be strictly read-only (no legacy .prev.md rename on disk)
+            $legacyPrev = $note -replace '\.md$', '.prev.md'
+            Write-Utf8NoBom -Path $legacyPrev -Content (Read-Utf8Text -Path $note)
+            $beforeHandoffFiles = @(Get-ChildItem -LiteralPath $sb.HandoffDir -Force | ForEach-Object { $_.Name } | Sort-Object) -join "`n"
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('view')).ExitCode 0
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('list')).ExitCode 0
+            $afterHandoffFiles = @(Get-ChildItem -LiteralPath $sb.HandoffDir -Force | ForEach-Object { $_.Name } | Sort-Object) -join "`n"
+            Assert-Equal $afterHandoffFiles $beforeHandoffFiles 'view and list must never mutate files in HANDOFF_DIR'
+        } finally {
+            Remove-TestSandbox $sb
+        }
+    }
+
+    It 'previews unbackticked (marketing)/layout.tsx without suffix-matching prose words, and aligns branch-switch history between info and changes' {
+        $sb = New-TestSandbox
+        try {
+            Initialize-TestGitRepo -Sandbox $sb -Branch 'main'
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir '(marketing)\layout.tsx') -Content "export const layout = 'v1';`n"
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir 'bin\test') -Content "echo v1`n"
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('add', '-A') -Sandbox $sb
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('commit', '-m', 'add layout and bin/test') -Sandbox $sb
+
+            $i0 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            $draft = Get-InfoField -Output $i0.Output -Label 'Draft'
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft -Modified '- (marketing)/layout.tsx - updated header layout after test run')
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save')).ExitCode 0
+
+            # Fast-forward commit on a new branch modifying both files
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('checkout', '-b', 'feat/nav') -Sandbox $sb
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir '(marketing)\layout.tsx') -Content "export const layout = 'v2';`n"
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir 'bin\test') -Content "echo v2`n"
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('add', '-A') -Sandbox $sb
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('commit', '-m', 'feat: nav update') -Sandbox $sb
+
+            $i1 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            $ch1 = Invoke-Handoff -Sandbox $sb -Arguments @('changes', '-Preview')
+            Assert-Equal $i1.ExitCode 0
+            Assert-Equal $ch1.ExitCode 0 "changes -Preview failed: $($ch1.Output)"
+
+            # History status should agree on BRANCH SWITCHED
+            Assert-Match $i1.Output 'History:\s+BRANCH SWITCHED'
+            Assert-Match $ch1.Output 'History:\s+BRANCH SWITCHED'
+
+            # Preview section (after ---) must include (marketing)/layout.tsx and NOT bin/test from prose word "test"
+            $previewPart = ($ch1.Output -split '(?m)^---\r?$')[1]
+            Assert-Contains $previewPart "layout = 'v2'" "Preview missed unbackticked (marketing)/layout.tsx:`n$previewPart"
+            Assert-NotContains $previewPart 'echo v2' "Preview falsely suffix-matched bin/test from prose word 'test':`n$previewPart"
         } finally {
             Remove-TestSandbox $sb
         }
@@ -620,6 +772,107 @@ Describe 'handoff.ps1 - Concurrency, Backups & AutoDraft' {
             Assert-NotEqual $hash2 $hash1
             $freshSave = Invoke-Handoff -Sandbox $sb -Arguments @('save', '-ExpectedHash', $hash2)
             Assert-Equal $freshSave.ExitCode 0 "Expected fresh -ExpectedHash to succeed: $($freshSave.Output)"
+        } finally {
+            Remove-TestSandbox $sb
+        }
+    }
+
+    It 'enforces noteHash:factsHash with save -WithFacts -ExpectedHash, rolls back on >250-line note, and flags newer facts drafts' {
+        $sb = New-TestSandbox
+        try {
+            Initialize-TestGitRepo -Sandbox $sb
+            $i0 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            $draft = Get-InfoField -Output $i0.Output -Label 'Draft'
+            $notePath = Get-InfoField -Output $i0.Output -Label 'Note'
+            $factsDraft = Get-InfoField -Output $i0.Output -Label 'Facts draft'
+            $factsPath = $notePath -replace '\.md$', '.facts.md'
+
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft -Objective '- Goal: v1')
+            Write-Utf8NoBom -Path $factsDraft -Content (New-ValidFactsDraft -Decisions '- Facts v1 (Why: seed, 2026-12-09)')
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save', '-WithFacts')).ExitCode 0
+
+            $i1 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            $nh1 = Get-InfoField -Output $i1.Output -Label 'Note hash'
+            $fh1 = Get-InfoField -Output $i1.Output -Label 'Facts hash'
+
+            # Concurrent chat updates facts only
+            Write-Utf8NoBom -Path $factsDraft -Content (New-ValidFactsDraft -Decisions '- Facts v2 concurrent (Why: race, 2026-12-09)')
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save', '-Facts')).ExitCode 0
+            $factsV2 = Read-Utf8Text -Path $factsPath
+
+            # Single hash with -WithFacts must be rejected (exit 1)
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft -Objective '- Goal: v2')
+            Write-Utf8NoBom -Path $factsDraft -Content (New-ValidFactsDraft -Decisions '- Facts v3 stale (Why: race, 2026-12-09)')
+            $rSingle = Invoke-Handoff -Sandbox $sb -Arguments @('save', '-WithFacts', '-ExpectedHash', $nh1)
+            Assert-NotEqual $rSingle.ExitCode 0 'save -WithFacts -ExpectedHash must reject single hash without factsHash'
+
+            # Stale facts hash in noteHash:factsHash pair must be rejected
+            $rStale = Invoke-Handoff -Sandbox $sb -Arguments @('save', '-WithFacts', '-ExpectedHash', "${nh1}:${fh1}")
+            Assert-NotEqual $rStale.ExitCode 0 'save -WithFacts -ExpectedHash must reject stale factsHash'
+            Assert-Equal (Read-Utf8Text -Path $factsPath) $factsV2 'Facts must remain untouched after ExpectedHash rejection'
+
+            # >250-line note fails and leaves facts untouched + facts draft preserved
+            $longBody = (@(1..260 | ForEach-Object { "- line $_" }) -join "`n")
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft -Verified $longBody)
+            $rLong = Invoke-Handoff -Sandbox $sb -Arguments @('save', '-WithFacts')
+            Assert-Equal $rLong.ExitCode 1 "Expected exit 1 for >250-line note: $($rLong.Output)"
+            Assert-Equal (Read-Utf8Text -Path $factsPath) $factsV2 'Facts must remain untouched when >250-line note fails'
+            Assert-FileExists $factsDraft 'Facts draft must be preserved when paired save fails'
+
+            # Refresh both hashes and succeed
+            $i2 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            $fh2 = Get-InfoField -Output $i2.Output -Label 'Facts hash'
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft -Objective '- Goal: v2 valid')
+            $rOk = Invoke-Handoff -Sandbox $sb -Arguments @('save', '-WithFacts', '-ExpectedHash', "${nh1}:${fh2}")
+            Assert-Equal $rOk.ExitCode 0 "Expected save -WithFacts with matching noteHash:factsHash to succeed: $($rOk.Output)"
+
+            # Newer facts draft flagged in info
+            Start-Sleep -Milliseconds 1100
+            Write-Utf8NoBom -Path $factsDraft -Content (New-ValidFactsDraft -Decisions '- Newer unconfirmed fact (Why: test, 2026-12-09)')
+            $i3 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            Assert-Match $i3.Output 'Facts draft exists:\s+yes.*NEWER than saved facts' "info should flag newer unconfirmed facts draft:`n$($i3.Output)"
+        } finally {
+            Remove-TestSandbox $sb
+        }
+    }
+
+    It 'discards drafts cleanly with edit -DiscardDraft (single, -Facts, -WithFacts, and idempotent when absent)' {
+        $sb = New-TestSandbox
+        try {
+            Initialize-TestGitRepo -Sandbox $sb
+            $i0 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            $draft = Get-InfoField -Output $i0.Output -Label 'Draft'
+            $notePath = Get-InfoField -Output $i0.Output -Label 'Note'
+            $factsDraft = Get-InfoField -Output $i0.Output -Label 'Facts draft'
+            $factsPath = $notePath -replace '\.md$', '.facts.md'
+
+            # Save baseline note & facts so we verify DiscardDraft never touches saved files
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft)
+            Write-Utf8NoBom -Path $factsDraft -Content (New-ValidFactsDraft)
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save', '-WithFacts')).ExitCode 0
+
+            # Single note draft discard preserves facts draft
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft -Objective '- discard me')
+            Write-Utf8NoBom -Path $factsDraft -Content (New-ValidFactsDraft -Decisions '- keep me (Why: t, 2026-12-09)')
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('edit', '-DiscardDraft')).ExitCode 0
+            Assert-FileNotExists $draft
+            Assert-FileExists $factsDraft
+
+            # Idempotent when draft already absent
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('edit', '-DiscardDraft')).ExitCode 0
+
+            # -Facts discard removes facts draft
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('edit', '-DiscardDraft', '-Facts')).ExitCode 0
+            Assert-FileNotExists $factsDraft
+
+            # -WithFacts discard removes both drafts while keeping saved note & facts intact
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft -Objective '- discard both')
+            Write-Utf8NoBom -Path $factsDraft -Content (New-ValidFactsDraft -Decisions '- discard both (Why: t, 2026-12-09)')
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('edit', '-DiscardDraft', '-WithFacts')).ExitCode 0
+            Assert-FileNotExists $draft
+            Assert-FileNotExists $factsDraft
+            Assert-FileExists $notePath
+            Assert-FileExists $factsPath
         } finally {
             Remove-TestSandbox $sb
         }
@@ -741,6 +994,51 @@ Describe 'handoff.ps1 - Concurrency, Backups & AutoDraft' {
             $ok = Invoke-Handoff -Sandbox $sb -Arguments @('check')
             Assert-Match $ok.Output 'Accuracy:\s+OK'
             Assert-Match $ok.Output 'Result:\s+OK\s*$'
+        } finally {
+            Remove-TestSandbox $sb
+        }
+    }
+
+    It 'check accuracy handles .editorconfig, .gitignore, Dockerfile, Next.js (marketing)/[...slug], spaced paths, prose slashes, code symbols, and -SkipAccuracy' {
+        $sb = New-TestSandbox
+        try {
+            Initialize-TestGitRepo -Sandbox $sb
+            foreach ($rel in @('.editorconfig', '.gitignore', 'Dockerfile', 'app/(marketing)/[...slug]/page.tsx', 'docs/my spec.md')) {
+                Write-Utf8NoBom -Path (Join-Path $sb.RepoDir $rel) -Content "v1`n"
+            }
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('add', '-A') -Sandbox $sb
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('commit', '-m', 'seed edge-case paths') -Sandbox $sb
+
+            $i0 = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            $draft = Get-InfoField -Output $i0.Output -Label 'Draft'
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft)
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save')).ExitCode 0
+
+            # Modify all 5 tricky paths
+            foreach ($rel in @('.editorconfig', '.gitignore', 'Dockerfile', 'app/(marketing)/[...slug]/page.tsx', 'docs/my spec.md')) {
+                Write-Utf8NoBom -Path (Join-Path $sb.RepoDir $rel) -Content "v2`n"
+            }
+
+            $modified = @(
+                '- `.editorconfig` - enforce utf-8-bom for PS5.1/PS7 parity',
+                '- `.gitignore` - ignore build output for save/edit and read/write tests',
+                '- `Dockerfile` - bump alpine base (yes/no healthcheck)',
+                '- `app/(marketing)/[...slug]/page.tsx:1` - catch-all route using `console.log`, `process.env`, and `Object.keys`',
+                '- `docs/my spec.md` - document rollout notes'
+            ) -join "`n"
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft -Modified $modified)
+
+            $chk = Invoke-Handoff -Sandbox $sb -Arguments @('check')
+            Assert-Equal $chk.ExitCode 0 "check failed: $($chk.Output)"
+            Assert-Match $chk.Output 'Accuracy:\s+OK' "Unexpected accuracy warnings:`n$($chk.Output)"
+            Assert-Match $chk.Output 'Result:\s+OK\s*$'
+
+            # -SkipAccuracy skips accuracy warnings when intentionally editing another section
+            Write-Utf8NoBom -Path $draft -Content (New-ValidNoteDraft -Modified '- `nonexistent/ghost.ts` - intentional mismatch')
+            $skipChk = Invoke-Handoff -Sandbox $sb -Arguments @('check', '-SkipAccuracy')
+            Assert-Equal $skipChk.ExitCode 0 "check -SkipAccuracy failed: $($skipChk.Output)"
+            Assert-NotMatch $skipChk.Output 'Accuracy:\s+\d+\s+warning' "Expected -SkipAccuracy to omit warnings:`n$($skipChk.Output)"
+            Assert-Match $skipChk.Output 'Result:\s+OK\s*$'
         } finally {
             Remove-TestSandbox $sb
         }

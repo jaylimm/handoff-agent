@@ -3,5 +3,6 @@
   "name": "handoff-agent",
   "description": "Per-project session handoff notes with a worktree-shared project facts file across VS Code Copilot, Copilot CLI, Antigravity, Claude Code, and Codex: /handoff-save, /handoff-edit, /handoff-view, /handoff-resume.",
   "version": "0.3.0",
+  "repository": "https://github.com/jaylimm/handoff-agent",
   "keywords": ["handoff", "session", "resume", "memory", "copilot", "claude-code", "codex", "antigravity"]
 }

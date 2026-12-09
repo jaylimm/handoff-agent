@@ -101,6 +101,83 @@ Describe 'handoff-hook.ps1 - SessionStart & PreCompact Hooks' {
             Remove-TestSandbox $sb
         }
     }
+
+    It 'runs exact hooks.json command via cmd /c with balanced parens, file:/// URI, empty stdin, 0-commit unchanged repo, and newer draft notice' {
+        $sb = New-TestSandbox
+        try {
+            Initialize-TestGitRepo -Sandbox $sb
+            $installScript = Join-Path (Get-HandoffRepoRoot) 'install.ps1'
+            New-Item -ItemType Directory -Force -Path (Join-Path $sb.FakeHome '.gemini\antigravity') | Out-Null
+
+            $info = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            $draftPath = Get-InfoField -Output $info.Output -Label 'Draft'
+            Write-Utf8NoBom -Path $draftPath -Content (New-ValidNoteDraft -Objective '- Goal: hook cmd parity')
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save')).ExitCode 0
+
+            $resInstall = Invoke-PowerShellScript -ScriptPath $installScript -ArgumentList @('-Tools', 'Antigravity', '-WithHooks') -WorkingDirectory (Get-HandoffRepoRoot) -Environment (New-SandboxEnv -Sandbox $sb)
+            Assert-Equal $resInstall.ExitCode 0 "Antigravity install -WithHooks failed: $($resInstall.Output)"
+
+            $bundleDir = Join-Path $sb.FakeHome '.gemini\config\plugins\handoff-agent'
+            $hjRaw = Read-Utf8Text -Path (Join-Path $bundleDir 'hooks.json')
+            Assert-Match $hjRaw '"SessionStart"\s*:\s*\[' "Installed hooks.json unwrapped SessionStart array:`n$hjRaw"
+            $hj = $hjRaw | ConvertFrom-Json
+            $cmdStr = @($hj.'handoff-session-reminder'.SessionStart)[0].command
+            $envMap = New-SandboxEnv -Sandbox $sb
+
+            # 1) Plain workspacePaths -> balanced parentheses with timezone offset preserved
+            $pPlain = @{ hookEventName = 'SessionStart'; conversationId = 'c1'; workspacePaths = @($sb.RepoDir) } | ConvertTo-Json -Compress
+            $rPlain = Invoke-CmdRaw -RawCommand $cmdStr -WorkingDirectory $bundleDir -Environment $envMap -StdinText $pPlain
+            Assert-Equal $rPlain.ExitCode 0 "cmd /c plain failed: $($rPlain.Output)"
+            $jPlain = $rPlain.StdOut.Trim() | ConvertFrom-Json
+            $md = $jPlain.injectSteps[0].systemMessage.metadata.user_markdown
+            Assert-Equal $jPlain.injectSteps[0].systemMessage.systemMessage '' 'systemMessage must stay empty'
+            $openParens = ([regex]::Matches($md, '\(')).Count
+            $closeParens = ([regex]::Matches($md, '\)')).Count
+            Assert-Equal $openParens $closeParens "Unbalanced parentheses in SessionStart user_markdown: $md"
+            Assert-Match $md 'saved \d{4}-\d{2}-\d{2} \d{2}:\d{2} \([+-]\d{2}:\d{2}\)' "Expected full timestamp with timezone in: $md"
+
+            # 2) file:///C%3A/... URI in workspacePaths decodes cleanly
+            $uriStr = ([System.Uri]$sb.RepoDir).AbsoluteUri
+            $encUri = $uriStr -replace '^file:///([A-Za-z]):/', 'file:///$1%3A/'
+            $pUri = @{ hookEventName = 'SessionStart'; conversationId = 'c2'; workspacePaths = @($encUri) } | ConvertTo-Json -Compress
+            $rUri = Invoke-CmdRaw -RawCommand $cmdStr -WorkingDirectory $bundleDir -Environment $envMap -StdinText $pUri
+            Assert-Equal $rUri.ExitCode 0 "cmd /c file:// URI failed: $($rUri.Output)"
+            $jUri = $rUri.StdOut.Trim() | ConvertFrom-Json
+            Assert-True ($null -ne $jUri.injectSteps -and $jUri.injectSteps.Count -ge 1) "Hook failed to decode file:// URI '$encUri': $($rUri.StdOut)"
+
+            # 3) Empty stdin -> silent {}
+            $rEmpty = Invoke-CmdRaw -RawCommand $cmdStr -WorkingDirectory $bundleDir -Environment $envMap -StdinText ''
+            Assert-Equal $rEmpty.ExitCode 0
+            Assert-Equal $rEmpty.StdOut.Trim() '{}'
+
+            # 4) Unconfirmed newer draft surfaces notice in banner
+            Start-Sleep -Milliseconds 1100
+            Write-Utf8NoBom -Path $draftPath -Content (New-ValidNoteDraft -Objective '- Goal: unconfirmed newer draft')
+            $rDraft = Invoke-CmdRaw -RawCommand $cmdStr -WorkingDirectory $bundleDir -Environment $envMap -StdinText $pPlain
+            Assert-Equal $rDraft.ExitCode 0
+            $jDraft = $rDraft.StdOut.Trim() | ConvertFrom-Json
+            Assert-Match $jDraft.injectSteps[0].systemMessage.metadata.user_markdown '(?i)unsaved|unconfirmed|newer.*draft' "Banner should surface newer unconfirmed draft: $($rDraft.StdOut)"
+
+            # 5) Unchanged 0-commit git repo says "repo unchanged" (not "changes since save")
+            $zeroDir = Join-Path $sb.Root 'zero-hook-repo'
+            Initialize-TestGitRepo -Sandbox $sb -RepoDir $zeroDir -NoCommit
+            Write-Utf8NoBom -Path (Join-Path $zeroDir 'a.txt') -Content "hello`n"
+            $iZero = Invoke-Handoff -Sandbox $sb -Arguments @('info') -WorkingDirectory $zeroDir
+            $dZero = Get-InfoField -Output $iZero.Output -Label 'Draft'
+            Write-Utf8NoBom -Path $dZero -Content (New-ValidNoteDraft -Modified '- `a.txt` - new file')
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save') -WorkingDirectory $zeroDir).ExitCode 0
+
+            $pZero = @{ hookEventName = 'SessionStart'; conversationId = 'c3'; workspacePaths = @($zeroDir) } | ConvertTo-Json -Compress
+            $rZero = Invoke-CmdRaw -RawCommand $cmdStr -WorkingDirectory $bundleDir -Environment $envMap -StdinText $pZero
+            Assert-Equal $rZero.ExitCode 0
+            $jZero = $rZero.StdOut.Trim() | ConvertFrom-Json
+            $mdZero = $jZero.injectSteps[0].systemMessage.metadata.user_markdown
+            Assert-Contains $mdZero 'repo unchanged' "Unchanged 0-commit repo should report 'repo unchanged': $mdZero"
+            Assert-NotContains $mdZero 'changes since save' "Unchanged 0-commit repo must not report 'changes since save': $mdZero"
+        } finally {
+            Remove-TestSandbox $sb
+        }
+    }
 }
 
 Describe 'install.ps1 - Modes, Bundles, Hooks & Safety' {
@@ -117,10 +194,11 @@ Describe 'install.ps1 - Modes, Bundles, Hooks & Safety' {
             New-Item -ItemType Directory -Force -Path (Join-Path $sb.FakeHome '.claude') | Out-Null
             New-Item -ItemType Directory -Force -Path (Join-Path $sb.FakeHome '.gemini\antigravity') | Out-Null
 
-            $res = Invoke-PowerShellScript -ScriptPath $installScript -ArgumentList @('-WhatIf') -WorkingDirectory (Get-HandoffRepoRoot) -Environment (New-SandboxEnv -Sandbox $sb)
-            Assert-Equal $res.ExitCode 0 "install.ps1 -WhatIf failed: $($res.Output)"
+            $res = Invoke-PowerShellScript -ScriptPath $installScript -ArgumentList @('-WhatIf', '-WithHooks') -WorkingDirectory (Get-HandoffRepoRoot) -Environment (New-SandboxEnv -Sandbox $sb)
+            Assert-Equal $res.ExitCode 0 "install.ps1 -WhatIf -WithHooks failed: $($res.Output)"
             Assert-FileNotExists (Join-Path $sb.FakeHome '.agents\skills\handoff-save')
             Assert-FileNotExists (Join-Path $sb.FakeHome '.claude\skills\handoff-save')
+            Assert-FileNotExists (Join-Path $sb.FakeHome '.claude\settings.json')
             Assert-FileNotExists (Join-Path $sb.FakeHome '.gemini\config\plugins\handoff-agent')
             Assert-FileNotExists (Join-Path $sb.AppData 'Code\User\prompts\handoff.agent.md')
         } finally {
@@ -236,8 +314,10 @@ Describe 'install.ps1 - Modes, Bundles, Hooks & Safety' {
             $agyHooks = (Read-Utf8Text -Path (Join-Path $sb.FakeHome '.gemini\config\plugins\handoff-agent\hooks.json')) | ConvertFrom-Json
             Assert-True ([bool]$agyHooks.'handoff-session-reminder'.enabled) 'Expected Antigravity hooks.json enabled with -WithHooks'
 
-            # Claude settings preserved custom settings & wired handoff-hook.ps1
+            # Claude settings preserved custom settings & wired handoff-hook.ps1 as proper JSON arrays
             $settingsAfterInstall = Read-Utf8Text -Path $claudeSettings
+            Assert-Match $settingsAfterInstall '"PreCompact"\s*:\s*\[' "PreCompact must be a JSON array:`n$settingsAfterInstall"
+            Assert-Match $settingsAfterInstall '"hooks"\s*:\s*\[' "Inner hooks must be a JSON array:`n$settingsAfterInstall"
             $parsedInstall = $settingsAfterInstall | ConvertFrom-Json
             Assert-Equal $parsedInstall.theme 'dark' 'install -WithHooks must preserve existing Claude settings'
             Assert-Contains $settingsAfterInstall 'echo custom-user-hook' 'install -WithHooks must preserve unrelated Claude hooks'
@@ -278,6 +358,105 @@ Describe 'install.ps1 - Modes, Bundles, Hooks & Safety' {
         }
     }
 
+    It 'preserves raw JSON arrays on empty {} and no-hooks settings.json and toggles hooks off via -WithoutHooks' {
+        $sb = New-TestSandbox
+        try {
+            $installScript = Join-Path (Get-HandoffRepoRoot) 'install.ps1'
+            New-Item -ItemType Directory -Force -Path (Join-Path $sb.FakeHome '.claude') | Out-Null
+            New-Item -ItemType Directory -Force -Path (Join-Path $sb.FakeHome '.gemini\antigravity') | Out-Null
+            $claudeSettings = Join-Path $sb.FakeHome '.claude\settings.json'
+
+            # 1) Empty {} settings.json
+            Write-Utf8NoBom -Path $claudeSettings -Content '{}'
+            $rEmpty = Invoke-PowerShellScript -ScriptPath $installScript -ArgumentList @('-Tools', 'Claude Code,Antigravity', '-WithHooks') -WorkingDirectory (Get-HandoffRepoRoot) -Environment (New-SandboxEnv -Sandbox $sb)
+            Assert-Equal $rEmpty.ExitCode 0 "install -WithHooks on {} failed: $($rEmpty.Output)"
+            $rawEmpty = Read-Utf8Text -Path $claudeSettings
+            Assert-Match $rawEmpty '"PreCompact"\s*:\s*\[' "PreCompact not serialized as array on {}:`n$rawEmpty"
+            Assert-Match $rawEmpty '"hooks"\s*:\s*\[' "Inner hooks not serialized as array on {}:`n$rawEmpty"
+
+            # 2) Existing settings.json without hooks key + single-element user array
+            Write-Utf8NoBom -Path $claudeSettings -Content '{"theme":"dark","permissions":{"allow":["Read"]}}'
+            $rNoHooks = Invoke-PowerShellScript -ScriptPath $installScript -ArgumentList @('-Tools', 'Claude Code,Antigravity', '-WithHooks') -WorkingDirectory (Get-HandoffRepoRoot) -Environment (New-SandboxEnv -Sandbox $sb)
+            Assert-Equal $rNoHooks.ExitCode 0 "install -WithHooks without hooks key failed: $($rNoHooks.Output)"
+            $rawNoHooks = Read-Utf8Text -Path $claudeSettings
+            Assert-Match $rawNoHooks '"allow"\s*:\s*\[' "Existing single-element user array was unwrapped:`n$rawNoHooks"
+            Assert-Match $rawNoHooks '"PreCompact"\s*:\s*\[' "PreCompact not serialized as array:`n$rawNoHooks"
+            Assert-Match $rawNoHooks '"hooks"\s*:\s*\[' "Inner hooks not serialized as array:`n$rawNoHooks"
+
+            # 3) Combining -WithHooks and -WithoutHooks must fail cleanly
+            $rBoth = Invoke-PowerShellScript -ScriptPath $installScript -ArgumentList @('-WithHooks', '-WithoutHooks') -WorkingDirectory (Get-HandoffRepoRoot) -Environment (New-SandboxEnv -Sandbox $sb)
+            Assert-NotEqual $rBoth.ExitCode 0 'Combining -WithHooks and -WithoutHooks should fail'
+
+            # 4) -WithoutHooks disables hooks cleanly while keeping skills & user settings intact
+            $rOff = Invoke-PowerShellScript -ScriptPath $installScript -ArgumentList @('-Tools', 'Claude Code,Antigravity', '-WithoutHooks') -WorkingDirectory (Get-HandoffRepoRoot) -Environment (New-SandboxEnv -Sandbox $sb)
+            Assert-Equal $rOff.ExitCode 0 "install -WithoutHooks failed: $($rOff.Output)"
+            $rawOff = Read-Utf8Text -Path $claudeSettings
+            Assert-NotContains $rawOff 'handoff-hook.ps1' 'WithoutHooks must remove Claude hook'
+            Assert-Match $rawOff '"allow"\s*:\s*\[' 'WithoutHooks must preserve user single-element array'
+            Assert-Equal (($rawOff | ConvertFrom-Json).theme) 'dark'
+            $agyOff = (Read-Utf8Text -Path (Join-Path $sb.FakeHome '.gemini\config\plugins\handoff-agent\hooks.json')) | ConvertFrom-Json
+            Assert-False ([bool]$agyOff.'handoff-session-reminder'.enabled) 'WithoutHooks must disable Antigravity hooks.json'
+            Assert-FileExists (Join-Path $sb.FakeHome '.claude\skills\handoff-save\SKILL.md') 'WithoutHooks must keep Claude skills installed'
+            Assert-FileExists (Join-Path $sb.FakeHome '.gemini\config\plugins\handoff-agent\plugin.json') 'WithoutHooks must keep Antigravity bundle installed'
+        } finally {
+            Remove-TestSandbox $sb
+        }
+    }
+
+    It 'does not falsely detect Copilot CLI from ~/.copilot/handoffs and preserves shared ~/.agents/skills during subset -Uninstall' {
+        # Case A: ~/.copilot/handoffs alone must NOT trigger Copilot CLI detection
+        $sbA = New-TestSandbox
+        try {
+            Initialize-TestGitRepo -Sandbox $sbA
+            $installScript = Join-Path (Get-HandoffRepoRoot) 'install.ps1'
+
+            # Run handoff.ps1 info with default HANDOFF_DIR (creates ~/.copilot/handoffs in fake home)
+            $envDefaultHandoff = New-SandboxEnv -Sandbox $sbA -ExtraEnv @{ HANDOFF_DIR = $null }
+            $infoRes = Invoke-PowerShellScript -ScriptPath (Join-Path (Get-HandoffRepoRoot) 'skills\handoff-save\scripts\handoff.ps1') -ArgumentList @('info') -WorkingDirectory $sbA.RepoDir -Environment $envDefaultHandoff
+            Assert-Equal $infoRes.ExitCode 0 "info failed: $($infoRes.Output)"
+            Assert-FileExists (Join-Path $sbA.FakeHome '.copilot\handoffs')
+
+            # Strip any host copilot binary from PATH so detection tests directory heuristics only
+            $cleanPath = (@($PSHOME, (Join-Path $env:SystemRoot 'System32'), (Split-Path -Parent (Get-Command git).Source)) | Select-Object -Unique) -join ';'
+            $envClean = New-SandboxEnv -Sandbox $sbA -ExtraEnv @{ HANDOFF_DIR = $null; PATH = $cleanPath }
+            $resInstall = Invoke-PowerShellScript -ScriptPath $installScript -WorkingDirectory (Get-HandoffRepoRoot) -Environment $envClean
+            Assert-Equal $resInstall.ExitCode 0 "install failed: $($resInstall.Output)"
+            Assert-Match $resInstall.Output 'Copilot CLI\s+no' "Bare ~/.copilot/handoffs must not trigger Copilot CLI detection:`n$($resInstall.Output)"
+            Assert-FileNotExists (Join-Path $sbA.FakeHome '.agents\skills\handoff-save')
+        } finally {
+            Remove-TestSandbox $sbA
+        }
+
+        # Case B: -Uninstall -Tools 'VS Code' preserves ~/.agents/skills when Codex is still present
+        $sbB = New-TestSandbox
+        try {
+            $installScript = Join-Path (Get-HandoffRepoRoot) 'install.ps1'
+            $cleanPathB = (@($PSHOME, (Join-Path $env:SystemRoot 'System32'), (Split-Path -Parent (Get-Command git).Source)) | Select-Object -Unique) -join ';'
+            $envB = New-SandboxEnv -Sandbox $sbB -ExtraEnv @{ PATH = $cleanPathB }
+            New-Item -ItemType Directory -Force -Path (Join-Path $sbB.AppData 'Code') | Out-Null
+            New-Item -ItemType Directory -Force -Path (Join-Path $sbB.FakeHome '.codex') | Out-Null
+
+            $resBoth = Invoke-PowerShellScript -ScriptPath $installScript -ArgumentList @('-Tools', 'VS Code,Codex') -WorkingDirectory (Get-HandoffRepoRoot) -Environment $envB
+            Assert-Equal $resBoth.ExitCode 0 "install both failed: $($resBoth.Output)"
+            Assert-FileExists (Join-Path $sbB.FakeHome '.agents\skills\handoff-save\SKILL.md')
+            Assert-FileExists (Join-Path $sbB.AppData 'Code\User\prompts\handoff.agent.md')
+
+            # Uninstalling VS Code alone must remove the VS Code agent but preserve shared ~/.agents/skills for Codex
+            $resVscOnly = Invoke-PowerShellScript -ScriptPath $installScript -ArgumentList @('-Uninstall', '-Tools', 'VS Code') -WorkingDirectory (Get-HandoffRepoRoot) -Environment $envB
+            Assert-Equal $resVscOnly.ExitCode 0 "subset uninstall failed: $($resVscOnly.Output)"
+            Assert-FileNotExists (Join-Path $sbB.AppData 'Code\User\prompts\handoff.agent.md')
+            Assert-FileExists (Join-Path $sbB.FakeHome '.agents\skills\handoff-save\SKILL.md') 'Subset uninstall of VS Code must preserve ~/.agents/skills while Codex is present'
+
+            # Uninstalling Codex removes the shared skills once no other shared tool remains (remove Code folder so VS Code isn't detected either)
+            Remove-Item -LiteralPath (Join-Path $sbB.AppData 'Code') -Recurse -Force
+            $resCodex = Invoke-PowerShellScript -ScriptPath $installScript -ArgumentList @('-Uninstall', '-Tools', 'Codex') -WorkingDirectory (Get-HandoffRepoRoot) -Environment $envB
+            Assert-Equal $resCodex.ExitCode 0
+            Assert-FileNotExists (Join-Path $sbB.FakeHome '.agents\skills\handoff-save')
+        } finally {
+            Remove-TestSandbox $sbB
+        }
+    }
+
     It 'safely unlinks directory junctions without deleting the junction target contents' {
         $sb = New-TestSandbox
         try {
@@ -294,6 +473,10 @@ Describe 'install.ps1 - Modes, Bundles, Hooks & Safety' {
             $junctionPath = Join-Path $skillsDir 'handoff-save'
 
             $mk = Invoke-Process -FilePath 'cmd.exe' -ArgumentList @('/c', 'mklink', '/J', $junctionPath, $targetDir) -WorkingDirectory $sb.Root
+            if ($mk.ExitCode -ne 0 -and $mk.Output -match '(?i)Access is denied|privilege') {
+                Set-ItResult -Skipped -Because 'Sandbox blocks mklink /J'
+                return
+            }
             Assert-Equal $mk.ExitCode 0 "mklink /J failed: $($mk.Output)"
 
             # Run install (replaces junction) and then uninstall — target sentinel MUST survive!
@@ -309,24 +492,35 @@ Describe 'install.ps1 - Modes, Bundles, Hooks & Safety' {
         }
     }
 
-    It 'satisfies repo red-lines: zero AGENTS.md/CLAUDE.md, valid 0.3.0 manifests, and clickable confirmation UX in skills' {
+    It 'satisfies repo red-lines: zero AGENTS.md/CLAUDE.md, synced manifests, and clickable confirmation UX in skills' {
         $root = Get-HandoffRepoRoot
         Assert-FileNotExists (Join-Path $root 'agent.md')
         Assert-FileNotExists (Join-Path $root 'AGENTS.md')
         Assert-FileNotExists (Join-Path $root 'CLAUDE.md')
 
+        $versions = @()
         foreach ($rel in @('plugin.json', '.antigravity-plugin\plugin.json', '.claude-plugin\plugin.json')) {
             $p = Join-Path $root $rel
             Assert-FileExists $p "Missing manifest: $rel"
             $obj = (Read-Utf8Text -Path $p) | ConvertFrom-Json
-            Assert-Equal $obj.version '0.3.0' "Expected version 0.3.0 in $rel"
+            Assert-Match $obj.version '^\d+\.\d+\.\d+$' "Expected semver version in $rel"
+            $versions += $obj.version
         }
+        Assert-Equal (@($versions | Select-Object -Unique).Count) 1 "Plugin manifest versions drifted: $($versions -join ', ')"
 
         $saveSkill = Read-Utf8Text -Path (Join-Path $root 'skills\handoff-save\SKILL.md')
         Assert-Contains $saveSkill 'ask_question' 'handoff-save/SKILL.md should wire interactive button tools'
         Assert-Contains $saveSkill 'AskUserQuestion' 'handoff-save/SKILL.md should wire Claude Code AskUserQuestion'
         Assert-Contains $saveSkill 'vscode_askQuestions' 'handoff-save/SKILL.md should wire VS Code vscode_askQuestions'
+        Assert-Contains $saveSkill '-DiscardDraft' 'handoff-save/SKILL.md should use edit -DiscardDraft on Cancel'
         Assert-NotContains $saveSkill '../handoff-save/scripts/handoff.ps1'
+
+        $editSkill = Read-Utf8Text -Path (Join-Path $root 'skills\handoff-edit\SKILL.md')
+        Assert-Contains $editSkill '-DiscardDraft' 'handoff-edit/SKILL.md should use edit -DiscardDraft on Cancel'
+        Assert-Contains $editSkill '-SkipAccuracy' 'handoff-edit/SKILL.md should reference -SkipAccuracy'
+
+        $resumeSkill = Read-Utf8Text -Path (Join-Path $root 'skills\handoff-resume\SKILL.md')
+        Assert-Contains $resumeSkill '-DiscardDraft' 'handoff-resume/SKILL.md should reference edit -DiscardDraft'
 
         foreach ($s in @('handoff-edit', 'handoff-view', 'handoff-resume')) {
             $txt = Read-Utf8Text -Path (Join-Path $root "skills\$s\SKILL.md")

@@ -14,14 +14,15 @@
       changes  List commits and changed files since the note was saved (safe on non-git and 0-commit repos).
                -Preview adds a bounded diff for changed files mentioned in "Modified Files & Key Changes".
       check    Validate the draft (sections, lint, size, possible secrets with finding IDs) without saving.
-               For notes it also warns when "Modified Files & Key Changes" doesn't match git (accuracy check).
-      edit     Copy the saved body (or .prev.1.md with -Prev) into the draft file for editing.
+               For notes it also warns when "Modified Files & Key Changes" doesn't match git (skip with -SkipAccuracy).
+      edit     Copy the saved body (or .prev.1.md with -Prev) into the draft file for editing, or remove
+               pending draft file(s) cleanly with -DiscardDraft (supports -Facts and -WithFacts).
       save     Validate the draft, add the auto-generated header, rotate backups (.prev.1/.prev.2/.prev.3),
                and atomically replace the target. Supports -WithFacts (paired atomic commit + rollback),
                -AutoDraft (deterministic git snapshot to .auto-draft.md), -ExpectedHash, -AllowSecret <id>,
-               -AllowSecrets, -Focus, and -Tool.
-      list     List every saved note (including slots and facts-only projects) with repo root and save time.
-      view     Print the current project's saved note (or facts with -Facts), or -Note <path> from `list`.
+               -AllowSecrets, -SkipAccuracy, -Focus, and -Tool.
+      list     List every saved note (including slots and facts-only projects) with repo root and save time (read-only).
+      view     Print the current project's saved note (or facts with -Facts), or -Note <path> from `list` (read-only).
 
     Limits: note body warns above 150 lines and is refused above 250; facts body warns above 140 and is refused above 150.
     Exit codes: 0 = OK, 1 = error / draft not savable, 2 = draft not saved because it may contain secrets.
@@ -38,6 +39,8 @@ param(
     [switch]$Facts,
     [switch]$WithFacts,
     [switch]$Prev,
+    [switch]$DiscardDraft,
+    [switch]$SkipAccuracy,
     [switch]$AutoDraft,
     [switch]$Preview,
     [switch]$AllowSecrets,
@@ -76,6 +79,27 @@ $MaxPreviewPerFile = 30
 $MaxPreviewLines = 120
 $MaxFingerprintTotalBytes = [long]25MB
 
+$KnownRootFiles = @(
+    'Dockerfile', 'Containerfile', 'Makefile', 'GNUmakefile', 'LICENSE', 'LICENCE',
+    'Procfile', 'Justfile', 'Gemfile', 'Rakefile', 'Vagrantfile', 'Brewfile',
+    'Jenkinsfile', 'Caddyfile', 'Tiltfile', 'Earthfile', 'CHANGELOG', 'README',
+    'NOTICE', 'AUTHORS', 'CODEOWNERS'
+)
+
+$KnownFileExtensions = @(
+    'ps1', 'psm1', 'psd1', 'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'py', 'pyi',
+    'go', 'rs', 'java', 'kt', 'kts', 'cs', 'fs', 'vb', 'cpp', 'cc', 'cxx', 'c',
+    'h', 'hpp', 'rb', 'php', 'swift', 'scala', 'dart', 'lua', 'r', 'jl', 'zig',
+    'md', 'mdx', 'txt', 'rst', 'adoc', 'json', 'jsonc', 'jsonl', 'yml', 'yaml',
+    'toml', 'ini', 'cfg', 'conf', 'xml', 'html', 'htm', 'css', 'scss', 'sass',
+    'less', 'svg', 'sql', 'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'vue',
+    'svelte', 'astro', 'prisma', 'graphql', 'gql', 'proto', 'tf', 'tfvars',
+    'hcl', 'gradle', 'csproj', 'fsproj', 'vbproj', 'sln', 'props', 'targets',
+    'lock', 'dockerfile', 'makefile', 'cmake', 'nix', 'ex', 'exs', 'erl', 'clj',
+    'cljs', 'hs', 'ml', 'mli', 'pl', 'pm', 'awk', 'sed', 'csv', 'tsv', 'diff',
+    'patch', 'pem', 'crt', 'key', 'pub', 'wasm'
+)
+
 $script:GitCommandInfo = Get-Command git -ErrorAction SilentlyContinue | Select-Object -First 1
 $script:GitExe = if ($script:GitCommandInfo) { $script:GitCommandInfo.Source } else { $null }
 
@@ -90,7 +114,7 @@ foreach ($item in @($AllowSecret)) {
 
 # Name, regex (named group 's' = the secret part), optional flags:
 #   Show       = safe to display unmasked (e.g. PEM header only)
-#   CheckValue = apply assignment/bearer value heuristics (catch passphrases, skip placeholders/identifiers)
+#   CheckValue = apply assignment/bearer value heuristics (catch real secrets, skip placeholders/prose)
 $SecretPatterns = @(
     @{ Name = 'GitHub token'; Rx = '\b(?<s>gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,})' },
     @{ Name = 'AWS access key'; Rx = '\b(?<s>(?:AKIA|ASIA)[0-9A-Z]{16})\b' },
@@ -105,8 +129,9 @@ $SecretPatterns = @(
     @{ Name = 'JWT'; Rx = '\b(?<s>eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*)' },
     @{ Name = 'Bearer token'; Rx = '(?i)(?:\bAuthorization\s*:\s*)?\bBearer\s+(?<s>[A-Za-z0-9._~+/=-]{16,})'; CheckValue = $true },
     @{ Name = 'Azure key'; Rx = '(?i)(?:^|[^A-Za-z0-9_])(?:AccountKey|SharedAccessKey)\s*=\s*[''"]?(?<s>[A-Za-z0-9+/=]{20,})' },
-    @{ Name = 'Password in URL'; Rx = '[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/:@]+:(?<s>[^\s@/]+)@' },
+    @{ Name = 'Password in URL'; Rx = '[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/:@]*:(?<s>[^\s/?#]+)@' },
     @{ Name = 'Token in URL'; Rx = '(?i)\bhttps?://(?<s>[^\s/:@]{12,})@' },
+    @{ Name = 'Query token in URL'; Rx = '(?i)[?&](?:access_token|private_token|auth_token|token|api_key|apikey|password|passwd|secret|sig|signature)=(?<s>[^&#\s]{8,})'; CheckValue = $true },
     @{ Name = 'Connection-string password'; Rx = '(?i)(?:(?<=;\s*)(?:Password|Pwd)\s*=\s*(?<s>[^;\s''"]+)|\b(?:Password|Pwd)\s*=\s*(?<s>[^;\s''"]+)(?=\s*;))' },
     @{ Name = 'Secret assignment'; Rx = '(?i)(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_-]+[_-])?(?:password|passwd|secret(?:[_-]?key|[_-]?access[_-]?key)?|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|token)[''"]?\s*[:=]\s*[''"]?(?<s>[^\s''"`,;)}\]]{8,})'; CheckValue = $true }
 )
@@ -166,16 +191,20 @@ function Invoke-GitBytes([string]$Dir, [string[]]$GitArgs) {
     return , $res.Bytes
 }
 
+function Invoke-GitLines([string]$Dir, [string[]]$GitArgs) {
+    # Always returns a [string[]] array (empty @() on error or empty output; never wraps $null into @($null)).
+    $bytes = Invoke-GitBytes $Dir $GitArgs
+    if ($null -eq $bytes -or $bytes.Length -eq 0) { return , [string[]]@() }
+    $text = $Utf8.GetString($bytes) -replace "`r`n", "`n"
+    if ($text.EndsWith("`n")) { $text = $text.Substring(0, $text.Length - 1) }
+    if ($text.Length -eq 0) { return , [string[]]@() }
+    return , [string[]]($text -split "`n")
+}
+
 function Invoke-Git([string]$Dir, [string[]]$GitArgs) {
     # Always decode raw stdout bytes as UTF-8 so PS 5.1 (OEM code page) and PS 7 behave identically.
-    $bytes = Invoke-GitBytes $Dir $GitArgs
-    if ($null -eq $bytes) { return $null }
-    if ($bytes.Length -eq 0) { return $null }
-    $text = $Utf8.GetString($bytes)
-    $text = $text -replace "`r`n", "`n"
-    if ($text.EndsWith("`n")) { $text = $text.Substring(0, $text.Length - 1) }
-    if ($text.Length -eq 0) { return $null }
-    $lines = $text -split "`n"
+    $lines = Invoke-GitLines $Dir $GitArgs
+    if ($lines.Count -eq 0) { return $null }
     if ($lines.Count -eq 1) { return $lines[0] }
     return $lines
 }
@@ -186,11 +215,27 @@ function Test-Git([string]$Dir, [string[]]$GitArgs) {
     return ($res.ExitCode -eq 0)
 }
 
+function Get-EmptyTreeHash([string]$Root) {
+    $fmt = Invoke-Git $Root @('rev-parse', '--show-object-format') | Select-Object -First 1
+    if ($fmt -eq 'sha256') { return '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321' }
+    return '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+}
+
 function Protect-RemoteUrl([string]$Url) {
     if (-not $Url) { return $Url }
-    # Redact user:pass@ in any URL scheme, and single-token userinfo in http(s)/ftp(s) URLs.
-    $safe = [regex]::Replace($Url, '(^[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/:@]+:[^\s/@]+@', '${1}***@')
-    $safe = [regex]::Replace($safe, '(?i)(^(?:https?|ftps?)://)[^\s/@]+@', '${1}***@')
+    $safe = $Url
+    # Split authority on the LAST '@' before path/query/fragment so passwords containing '@' or empty usernames redact cleanly.
+    if ($safe -match '^(?<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)(?<auth>[^/?#]*)@(?<rest>.+)$') {
+        $scheme = $Matches['scheme']
+        $auth = $Matches['auth']
+        $rest = $Matches['rest']
+        $isSsh = $scheme -match '^(?i)(?:git\+)?ssh://$'
+        if ($auth.Contains(':') -or (-not $isSsh -and $auth.Length -gt 0)) {
+            $safe = "${scheme}***@${rest}"
+        }
+    }
+    # Redact sensitive query-string parameters.
+    $safe = [regex]::Replace($safe, '(?i)([?&](?:access_token|private_token|auth_token|token|api_key|apikey|key|password|passwd|secret|sig|signature)=)[^&#\s]+', '${1}***')
     return $safe
 }
 
@@ -248,14 +293,47 @@ function Get-BasePath([string]$Root) {
     return (Join-Path $HandoffDir "$name-$hash")
 }
 
+function Split-NoteFileName([string]$FileName) {
+    # Anchored on the 8-hex root hash so folder names containing "--" (e.g. my--app-51608ee6.md)
+    # and slots containing dots (e.g. feat_v0.3.0) both parse unambiguously.
+    if ($FileName -match '^(?<base>.+-[0-9a-f]{8})(?:--(?<slot>.+))?\.md$') {
+        return [pscustomobject]@{
+            Matched = $true
+            Base    = $Matches['base']
+            Slot    = if ($Matches['slot']) { $Matches['slot'] } else { $null }
+        }
+    }
+    return [pscustomobject]@{ Matched = $false; Base = ($FileName -replace '\.md$', ''); Slot = $null }
+}
+
 function ConvertTo-SafeSlot([string]$Name) {
-    $s = ($Name.Trim() -replace '[^\w.-]', '-') -replace '-{2,}', '-'
-    $s = $s.Trim('.-')
+    $raw = $Name.Trim()
+    if (-not $raw) { Stop-WithError "Invalid slot name: '$Name'." }
+    # Preserve '/' vs '-' separation by mapping path separators to '_', so feat/auth != feat-auth.
+    $hadLossy = ($raw -match '--' -or $raw -match '[^\w./\\-]')
+    $s = $raw -replace '[/\\]', '_'
+    $s = ($s -replace '[^\w.-]', '-') -replace '-{2,}', '-'
+    $s = $s.Trim('.-_')
     if (-not $s) { Stop-WithError "Invalid slot name: '$Name'." }
-    if ($s -match '^(?:prev(?:\.\d+)?|draft|auto-draft|facts(?:\.(?:prev(?:\.\d+)?|draft|archive))?)$') {
+
+    # Reject reserved names or reserved dot-segments anywhere (e.g. auth.facts, auth.draft, auth.prev.1).
+    $segments = @($s -split '\.')
+    foreach ($seg in $segments) {
+        if ($seg -match '^(?i)(?:prev|draft|auto-draft|facts|archive|tmp)$') {
+            Stop-WithError "Reserved slot name or segment in '$Name' (cannot use .facts/.draft/.auto-draft/.prev/.archive/.tmp)."
+        }
+    }
+    if ($s -match '(?i)(?:^|\.)(?:prev(?:\.\d+)?|draft|auto-draft|facts(?:\.(?:prev(?:\.\d+)?|draft|archive))?|archive|tmp)$') {
         Stop-WithError "Reserved slot name: '$Name'."
     }
-    if ($s.Length -gt 64) { $s = $s.Substring(0, 64).TrimEnd('.-') }
+
+    $needsHash = $hadLossy -or ($s.Length -gt 64)
+    if ($needsHash) {
+        $suffix = (Get-Sha256Hex ($Utf8.GetBytes($raw))).Substring(0, 4)
+        $prefix = if ($s.Length -gt 59) { $s.Substring(0, 59).TrimEnd('.-_') } else { $s }
+        if (-not $prefix) { $prefix = 'slot' }
+        $s = "$prefix-$suffix"
+    }
     return $s
 }
 
@@ -346,14 +424,14 @@ function Get-NumStat([string]$Root, [string]$Base) {
     } else {
         @('-c', 'core.quotepath=off', 'diff', '--numstat', '--no-renames', '--cached')
     }
-    foreach ($line in @(Invoke-Git $Root $diffArgs)) {
+    foreach ($line in (Invoke-GitLines $Root $diffArgs)) {
         if (-not $line) { continue }
         $parts = "$line" -split "`t"
         if ($parts.Count -lt 3) { continue }
         $map[$parts[2]] = if ($parts[0] -eq '-') { 'binary' } else { "+$($parts[0])/-$($parts[1])" }
     }
     if (-not $Base) {
-        foreach ($line in @(Invoke-Git $Root @('-c', 'core.quotepath=off', 'diff', '--numstat', '--no-renames'))) {
+        foreach ($line in (Invoke-GitLines $Root @('-c', 'core.quotepath=off', 'diff', '--numstat', '--no-renames'))) {
             if (-not $line) { continue }
             $parts = "$line" -split "`t"
             if ($parts.Count -lt 3) { continue }
@@ -377,8 +455,8 @@ function Get-GitState([string]$Root) {
     $head = Invoke-Git $Root @('log', '-1', '--format=%h %s') | Select-Object -First 1
     $state.Head = if ($head) { $head } else { '(no commits yet)' }
     $state.HeadSha = Invoke-Git $Root @('rev-parse', '--verify', '--quiet', 'HEAD') | Select-Object -First 1
-    $changes = Invoke-Git $Root @('-c', 'core.quotepath=off', 'status', '--short', '--untracked-files=all')
-    if ($changes) { $state.Changes = @($changes) }
+    $changes = Invoke-GitLines $Root @('-c', 'core.quotepath=off', 'status', '--short', '--untracked-files=all')
+    if ($changes.Count -gt 0) { $state.Changes = $changes }
     return $state
 }
 
@@ -516,19 +594,28 @@ function Test-SecretValueLikelyReal([string]$Value) {
     if (-not $Value -or $Value.Length -lt 8) { return $false }
     # Obvious template / environment variable references
     if ($Value -match '^(\$\{|\$[A-Za-z_]|<[A-Za-z_]|%[^%\s]+%|\{\{|\*{3}|process\.env|os\.environ|env[.:])') { return $false }
-    # Obvious placeholder values
+    # Obvious placeholder values (intentionally NOT skipping "my_*" so real secrets like my_prod_pass_2026 are caught)
     if ($Value -match '(?i)^(x+|\*+|changeme|redacted|placeholder|password|passwd|secret|token|example|sample|dummy|fake|mock|none|null|true|false|undefined|todo|tbd)$') { return $false }
-    if ($Value -match '(?i)^(?:your|my|enter|insert|replace|example|sample|dummy|placeholder)[_-][A-Za-z0-9_-]+$') { return $false }
-    # File paths (e.g. path/to/secret.txt)
+    if ($Value -match '(?i)^(?:your|enter|insert|replace|example|sample|dummy|placeholder)[_-][A-Za-z0-9_-]+$') { return $false }
+    # URLs and file paths
+    if ($Value -match '^(?i)https?://') { return $false }
     if ($Value -match '[/\\]' -and $Value -match '(?i)\.(?:txt|md|json|ya?ml|toml|ini|env|conf|cfg|ps1|sh|py|js|ts|pem|key|crt|log)$') { return $false }
     # Non-secret coding/algorithm identifiers such as sha256_hex, md5_hex, hmac_sha256, bearer_token, etc.
     if ($Value -match '(?i)^(?:sha\d*|md5|hmac|crc\d*|base64|hex|utf\d*|ascii|uuid|json|yaml|toml|bearer)[_-][a-z0-9_-]+$') { return $false }
     if ($Value -match '^[a-z][a-z0-9]*_[a-z0-9_]+$' -and $Value -match '(?i)_(?:hex|hash|digest|name|path|file|dir|env|var|ref|type|mode|format|encoding|field|header|param|config|placeholder|example|key|token|secret|password)$' -and $Value.Length -lt 20) {
         return $false
     }
-    # Catch values with digits (>=8 chars) OR longer non-digit passphrases/secrets (>=12 chars)
+    # Values containing digits (>=8 chars) are strong secret signals once identifiers/placeholders above are excluded.
     if ($Value -match '\d') { return $true }
-    if ($Value.Length -ge 12) { return $true }
+    # Skip plain lowercase English prose words (e.g. "authentication") and lowercase snake_case code names (e.g. "authentication_middleware").
+    if ($Value -cmatch '^[a-z]{3,}(?:_[a-z]{3,})+$') { return $false }
+    if ($Value -cmatch '^[a-z]+(?:-[a-z]+)*$' -and $Value.Length -lt 20) { return $false }
+    # Catch longer passphrases (>=20 chars) or >=12-char values with symbols or mixed case + separators.
+    if ($Value.Length -ge 20) { return $true }
+    if ($Value.Length -ge 12) {
+        if ($Value -match '[^A-Za-z0-9_-]') { return $true }
+        if ($Value -cmatch '[A-Z]' -and $Value -cmatch '[a-z]' -and $Value -match '[_-]') { return $true }
+    }
     return $false
 }
 
@@ -560,17 +647,16 @@ function Find-Secrets([string]$Text, [int]$LineOffset = 0) {
 }
 
 function Protect-HeaderText([string]$HeaderText) {
-    # Defense-in-depth: run Find-Secrets on rendered header lines (skipping SHA metadata comments)
-    # and redact any matched secret value in-place so the auto-header never leaks tokens.
+    # Defense-in-depth: run Find-Secrets on rendered header lines (skipping machine SHA/path markers)
+    # and redact every matched secret value (including Private key markers) in-place.
     $lines = ($HeaderText -replace "`r`n", "`n") -split "`n"
     $redactedCount = 0
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        # Only skip machine-generated markers (paths, SHAs, format); user-supplied focus/tool/slot/branch are scanned.
         if ($lines[$i] -match '^<!--\s*handoff-(?:root|format|head|worktree|facts-file):') { continue }
         $hits = @(Find-Secrets $lines[$i])
         if ($hits.Count -gt 0) {
             foreach ($h in $hits) {
-                if ($h.Value -and $h.Name -ne 'Private key') {
+                if ($h.Value) {
                     $lines[$i] = $lines[$i].Replace($h.Value, '***')
                     $redactedCount++
                 }
@@ -713,6 +799,16 @@ function Assert-RepoMatch([string]$Path, [bool]$IsFacts, [string]$CheckoutRoot, 
     }
 }
 
+function Clear-ReadOnlyAttribute([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        $attrs = [IO.File]::GetAttributes($Path)
+        if ($attrs -band [IO.FileAttributes]::ReadOnly) {
+            [IO.File]::SetAttributes($Path, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
+        }
+    } catch { Write-Verbose "Could not clear ReadOnly attribute on $Path ($_)" }
+}
+
 function Get-BackupPaths([string]$TargetPath) {
     return @(
         ($TargetPath -replace '\.md$', '.prev.1.md'),
@@ -750,8 +846,10 @@ function Restore-FileSet($Snapshot) {
     foreach ($item in $Snapshot) {
         try {
             if ($item.Exists) {
+                Clear-ReadOnlyAttribute $item.Path
                 [IO.File]::WriteAllBytes($item.Path, $item.Bytes)
             } elseif (Test-Path -LiteralPath $item.Path) {
+                Clear-ReadOnlyAttribute $item.Path
                 Remove-Item -LiteralPath $item.Path -Force
             }
         } catch { $failed += $item.Path }
@@ -774,8 +872,16 @@ function Write-TempFile([string]$TargetPath, [string]$Content) {
 function Commit-TempWithRotation([string]$TmpPath, [string]$TargetPath) {
     $backups = Get-BackupPaths $TargetPath
     if (Test-Path -LiteralPath $TargetPath) {
-        if (Test-Path -LiteralPath $backups[1]) { Copy-Item -LiteralPath $backups[1] -Destination $backups[2] -Force }
-        if (Test-Path -LiteralPath $backups[0]) { Copy-Item -LiteralPath $backups[0] -Destination $backups[1] -Force }
+        Clear-ReadOnlyAttribute $TargetPath
+        if (Test-Path -LiteralPath $backups[1]) {
+            Clear-ReadOnlyAttribute $backups[2]
+            Copy-Item -LiteralPath $backups[1] -Destination $backups[2] -Force
+        }
+        if (Test-Path -LiteralPath $backups[0]) {
+            Clear-ReadOnlyAttribute $backups[1]
+            Copy-Item -LiteralPath $backups[0] -Destination $backups[1] -Force
+        }
+        Clear-ReadOnlyAttribute $backups[0]
         Copy-Item -LiteralPath $TargetPath -Destination $backups[0] -Force
         try {
             [IO.File]::Replace($TmpPath, $TargetPath, $null, $true)
@@ -851,6 +957,18 @@ function Build-NoteDocument([string]$CheckoutRoot, $GitState, [string]$Body, [st
     return [pscustomobject]@{ Content = ($checked.Text + $Body + "`n"); HeaderRedacted = $checked.RedactedCount }
 }
 
+function Trim-UnbacktickedToken([string]$RawToken) {
+    $tok = $RawToken.Trim('<', '>', ',', ';', '"', "'", '*')
+    # Preserve Next.js root route groups like (marketing)/layout.tsx and [id]/page.tsx.
+    if ($tok.StartsWith('(') -and $tok -notmatch '^\([^()\s]+\)[/\\]') { $tok = $tok.TrimStart('(') }
+    if ($tok.EndsWith(')') -and $tok -notmatch '[/\\]\([^()\s]+\)$') { $tok = $tok.TrimEnd(')') }
+    if ($tok.StartsWith('[') -and $tok -notmatch '^\[[^\[\]\s]+\][/\\]') { $tok = $tok.TrimStart('[') }
+    if ($tok.EndsWith(']') -and $tok -notmatch '[/\\]\[[^\[\]\s]+\]$') { $tok = $tok.TrimEnd(']') }
+    $tok = $tok -replace '#L\d+(?:-L?\d+)?$', '' -replace ':\d+(?:[-:]\d+)?$', ''
+    $tok = $tok.TrimEnd('.', ':', ',', ';')
+    return $tok
+}
+
 function Get-PreviewSectionCandidates([string]$Body) {
     $sec = Get-MarkdownSections $Body | Where-Object { $_.Name -eq 'Modified Files & Key Changes' } | Select-Object -First 1
     if (-not $sec) { return @() }
@@ -865,23 +983,21 @@ function Get-PreviewSectionCandidates([string]$Body) {
             if ($line -match ('^\s*' + [regex]::Escape($fenceChar) + '{3,}\s*$')) { $inFence = $false }
             continue
         }
-        # Backticked spans first (preserves spaces, [id], @scope, extensionless names)
+        # Backticked spans first (preserves spaces, [id], (group), @scope, extensionless names)
         foreach ($m in [regex]::Matches($line, '`([^`]+)`')) {
-            $tok = $m.Groups[1].Value.Trim() -replace ':\d+(?:-\d+)?$', ''
+            $tok = $m.Groups[1].Value.Trim() -replace '#L\d+(?:-L?\d+)?$', '' -replace ':\d+(?:[-:]\d+)?$', ''
             $tok = ($tok -replace '\\', '/') -replace '^\./', ''
             if ($tok -and $tok -notmatch '\s{2,}') { $candidates.Add($tok) }
         }
-        # Unbackticked tokens (split on whitespace, strip surrounding punctuation without mangling [id] or @scope)
+        # Unbackticked tokens: only include path-like tokens, dotted filenames, or known root files (never bare English words like "test").
         $stripped = [regex]::Replace($line, '`[^`]+`', ' ')
         foreach ($rawTok in ($stripped -split '\s+')) {
             if (-not $rawTok) { continue }
-            $tok = $rawTok.Trim('(', ')', '<', '>', ',', ';', '"', "'")
-            if ($tok.StartsWith('[') -and $tok -notmatch '\[[^\]]+\][/\\]') { $tok = $tok.TrimStart('[') }
-            if ($tok.EndsWith(']') -and $tok -notmatch '[/\\]\[[^\]]+\]$') { $tok = $tok.TrimEnd(']') }
-            $tok = $tok -replace ':\d+(?:-\d+)?$', ''
-            $tok = $tok.TrimEnd('.', ':', ')', ',')
+            $tok = Trim-UnbacktickedToken $rawTok
             $tok = ($tok -replace '\\', '/') -replace '^\./', ''
-            if ($tok) { $candidates.Add($tok) }
+            if (-not $tok) { continue }
+            $isPathLike = $tok.Contains('/') -or ($tok -match '\.[A-Za-z][A-Za-z0-9._-]*$') -or ($tok -match '^\.[A-Za-z0-9][A-Za-z0-9._-]*$') -or ($KnownRootFiles -contains $tok)
+            if ($isPathLike) { $candidates.Add($tok) }
         }
     }
     return @($candidates | Select-Object -Unique)
@@ -897,10 +1013,34 @@ function Test-PathMentioned([string]$RepoPath, [string[]]$Candidates) {
     return $false
 }
 
-function Get-NoteFileRefs([string]$Body, [string]$Root) {
+function Get-NoteFileRefs([string]$Body, [string]$Root, [string[]]$KnownPaths) {
     # File/folder references in "## Modified Files & Key Changes"; lines tagged [read] are read-only references.
     $sec = Get-MarkdownSections $Body | Where-Object { $_.Name -eq 'Modified Files & Key Changes' } | Select-Object -First 1
     if (-not $sec) { return @() }
+
+    $knownExact = @{}
+    $knownDirs = @{}
+    foreach ($kp in @($KnownPaths)) {
+        if (-not $kp) { continue }
+        $norm = $kp -replace '\\', '/'
+        $knownExact[$norm.ToLowerInvariant()] = $true
+        $slashIdx = $norm.IndexOf('/')
+        if ($slashIdx -gt 0) {
+            $knownDirs[$norm.Substring(0, $slashIdx).ToLowerInvariant()] = $true
+        }
+    }
+    try {
+        foreach ($d in @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue)) {
+            $knownDirs[$d.Name.ToLowerInvariant()] = $true
+        }
+        foreach ($f in @(Get-ChildItem -LiteralPath $Root -File -Force -ErrorAction SilentlyContinue)) {
+            $knownExact[$f.Name.ToLowerInvariant()] = $true
+        }
+    } catch { Write-Verbose "Could not enumerate root entries in $Root ($_)" }
+
+    $codeObjectPrefixes = '^(?i)(?:console|process|object|array|string|number|math|json|promise|date|error|regexp|buffer|window|document|navigator|location|history|system|io|file|path|regex|env|fs|os|sys|req|res|ctx|self|this|e|i)\.'
+    $cliCommandPrefix = '^(?i)(?:git|npm|npx|pnpm|yarn|pwsh|powershell|python|py|node|dotnet|cargo|go|make|docker|kubectl|curl|pytest|jest|vitest)\s+'
+
     $refs = [ordered]@{}
     $inFence = $false
     $fenceChar = ''
@@ -917,22 +1057,65 @@ function Get-NoteFileRefs([string]$Body, [string]$Root) {
         foreach ($m in [regex]::Matches($line, '`([^`]+)`')) { $tokens += , @($m.Groups[1].Value, $true) }
         $plain = [regex]::Replace($line, '`[^`]+`', ' ')
         foreach ($t in ($plain -split '\s+')) { if ($t) { $tokens += , @($t, $false) } }
+
         foreach ($pair in $tokens) {
-            $tok = $pair[0].Trim().Trim('(', ')', '<', '>', ',', ';', '"', "'", '*')
-            $tok = $tok.TrimEnd('.', ':', ',')
-            $tok = $tok -replace '#L\d+(?:-L?\d+)?$', '' -replace ':\d+(?:[-:]\d+)?$', ''
+            $raw = $pair[0].Trim()
+            $isBackticked = [bool]$pair[1]
+            if (-not $raw) { continue }
+            $hadRelativePrefix = ($raw -match '^\.\.?[/\\]')
+            $tok = if ($isBackticked) {
+                $v = $raw -replace '#L\d+(?:-L?\d+)?$', '' -replace ':\d+(?:[-:]\d+)?$', ''
+                $v.Trim()
+            } else {
+                Trim-UnbacktickedToken $raw
+            }
             $tok = ($tok -replace '\\', '/') -replace '^\./', ''
-            if (-not $tok -or $tok -match '\s' -or $tok -match '^(?:[a-z]+:)?//' -or $tok -match '[=*?|$(){}]') { continue }
+            if (-not $tok) { continue }
+            if ($tok -match '^(?:[a-zA-Z]+:)?//' -or $tok -match '[=*?|$@{}]' -or $tok -match '\(\)$') { continue }
             if ($tok -match '^[A-Za-z]:/') {
                 $rootNorm = ($Root -replace '\\', '/').TrimEnd('/') + '/'
                 if (-not $tok.StartsWith($rootNorm, [StringComparison]::OrdinalIgnoreCase)) { continue }
                 $tok = $tok.Substring($rootNorm.Length)
             }
-            $hasExt = $tok -match '\.[A-Za-z][A-Za-z0-9]{0,7}$'
+            # Allow spaces ONLY inside backticked file paths (never CLI commands like "npm test").
+            if ($tok -match '\s') {
+                if (-not $isBackticked -or $tok -match $cliCommandPrefix) { continue }
+                $existsSpaced = $knownExact.ContainsKey($tok.ToLowerInvariant()) -or (Test-Path -LiteralPath (Join-Path $Root $tok))
+                if (-not $existsSpaced -and -not ($tok.Contains('/') -and $tok -match '\.[A-Za-z][A-Za-z0-9]*$')) { continue }
+            }
+            if ($tok -notmatch '^[\w@.\[\]()+~ -][\w@.\[\]()+~ /-]*$') { continue }
+            # Reject unbalanced parens or function-call-like tokens.
+            if (($tok.Contains('(') -or $tok.Contains(')')) -and $tok -notmatch '\([^()\s/]+\)') { continue }
+
+            $tokLower = $tok.ToLowerInvariant()
+            $isKnownExact = $knownExact.ContainsKey($tokLower)
             $hasSlash = $tok.Contains('/')
-            # Plain-text tokens must contain a folder separator; backticked tokens may be bare file names.
-            if (-not ($hasSlash -or ($pair[1] -and $hasExt))) { continue }
-            if ($tok -notmatch '^[\w@.\[\]+~-][\w@.\[\]+~/-]*$') { continue }
+            $isDotfile = ($tok -match '^\.[A-Za-z0-9][A-Za-z0-9._-]*$')
+            $extMatch = [regex]::Match($tok, '\.([A-Za-z][A-Za-z0-9]*)$')
+            $hasKnownExt = $extMatch.Success -and ($KnownFileExtensions -contains $extMatch.Groups[1].Value.ToLowerInvariant())
+
+            if (-not $isKnownExact) {
+                if ($hasSlash) {
+                    if (-not $isBackticked) {
+                        # Avoid false warnings on prose slash words (save/edit, read/write, PS5.1/PS7, yes/no).
+                        $firstSeg = $tok.Substring(0, $tok.IndexOf('/')).ToLowerInvariant()
+                        $firstIsDir = $knownDirs.ContainsKey($firstSeg)
+                        if (-not ($hadRelativePrefix -or $firstIsDir -or $hasKnownExt)) { continue }
+                    }
+                } else {
+                    # Bare token without '/': accept dotfiles (.editorconfig, .gitignore), known root files (Dockerfile),
+                    # or backticked filenames with a real file extension (excluding code expressions like console.log / process.env).
+                    $isKnownRootName = ($KnownRootFiles -contains $tok)
+                    if ($isDotfile -or $isKnownRootName) {
+                        if (-not $isBackticked -and -not $isKnownRootName) { continue }
+                    } elseif ($isBackticked -and $hasKnownExt -and ($tok -notmatch $codeObjectPrefixes)) {
+                        # Accept backticked mistyped root file with a known source/config extension.
+                    } else {
+                        continue
+                    }
+                }
+            }
+
             if (-not $refs.Contains($tok)) { $refs[$tok] = $isRead } elseif (-not $isRead) { $refs[$tok] = $false }
         }
     }
@@ -962,25 +1145,25 @@ function Get-NoteAccuracy([string]$Root, [string]$Body, $PrevNoteInfo) {
 
     $sessionCommitted = @()
     $baseSha = $null
-    if ($PrevNoteInfo -and $PrevNoteInfo.HeadRef -and $git.HeadSha) {
+    if ($PrevNoteInfo -and $PrevNoteInfo.HeadRef -and $git.HeadSha -and $PrevNoteInfo.Root -and [string]::Equals($PrevNoteInfo.Root, $Root, [StringComparison]::OrdinalIgnoreCase)) {
         $baseSha = Invoke-Git $Root @('rev-parse', '--verify', '--quiet', "$($PrevNoteInfo.HeadRef)^{commit}") | Select-Object -First 1
         if ($baseSha -and -not (Test-Git $Root @('merge-base', '--is-ancestor', $baseSha, 'HEAD'))) { $baseSha = $null }
     }
     if ($baseSha) {
         $result.Baseline = "uncommitted changes + commits since the last saved note ($($baseSha.Substring(0, 12)))"
-        $sessionCommitted = @(Invoke-Git $Root @('-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', $baseSha, 'HEAD') | Where-Object { $_ })
+        $sessionCommitted = @(Invoke-GitLines $Root @('-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', $baseSha, 'HEAD') | Where-Object { $_ })
     } elseif ($git.HeadSha) {
         $result.Baseline = 'uncommitted changes + commits from the last 24 hours (no earlier note to compare with)'
-        $sessionCommitted = @(Invoke-Git $Root @('-c', 'core.quotepath=off', 'log', '--since=24.hours', '--name-only', '--pretty=format:', '--no-renames') | Where-Object { $_ })
+        $sessionCommitted = @(Invoke-GitLines $Root @('-c', 'core.quotepath=off', 'log', '--since=24.hours', '--name-only', '--pretty=format:', '--no-renames') | Where-Object { $_ })
     } else {
         $result.Baseline = 'uncommitted changes (no commits yet)'
     }
     foreach ($p in $sessionCommitted) { $changed.Add($p) }
     $changedList = @($changed | Select-Object -Unique)
 
-    $refs = @(Get-NoteFileRefs $Body $Root)
-    $tracked = @(Invoke-Git $Root @('-c', 'core.quotepath=off', 'ls-files') | Where-Object { $_ })
+    $tracked = @(Invoke-GitLines $Root @('-c', 'core.quotepath=off', 'ls-files') | Where-Object { $_ })
     $known = @($tracked) + @($changedList)
+    $refs = @(Get-NoteFileRefs $Body $Root $known)
     $warnings = @()
 
     foreach ($ref in $refs) {
@@ -1015,12 +1198,21 @@ function Ensure-WorktreeFactsMigrated([string]$CheckoutRoot, [string]$CanonicalR
     if (-not (Test-Path -LiteralPath $localFacts)) { return }
     $m = Test-RepoMatchStatus $localFacts $true $CheckoutRoot $CanonicalRoot
     if ($m.Status -eq 'YES') {
-        # Re-own the migrated file so every worktree (and the main checkout) passes the repo-match check.
-        $text = [IO.File]::ReadAllText($localFacts, $Utf8)
-        $text = $text.Replace("<!-- handoff-root: $($m.Owner) -->", "<!-- handoff-root: $CanonicalRoot -->")
-        $text = $text.Replace("**Root:** ``$($m.Owner)``", "**Root:** ``$CanonicalRoot``")
-        $tmp = Write-TempFile $CanonicalFactsPath $text
-        Move-Item -LiteralPath $tmp -Destination $CanonicalFactsPath -Force
+        try {
+            # Re-own the migrated file so every worktree (and the main checkout) passes the repo-match check,
+            # then remove the old worktree-local copy so `list` never displays a stale duplicate.
+            $text = [IO.File]::ReadAllText($localFacts, $Utf8)
+            $text = $text.Replace("<!-- handoff-root: $($m.Owner) -->", "<!-- handoff-root: $CanonicalRoot -->")
+            $text = $text.Replace("**Root:** ``$($m.Owner)``", "**Root:** ``$CanonicalRoot``")
+            $tmp = Write-TempFile $CanonicalFactsPath $text
+            Move-Item -LiteralPath $tmp -Destination $CanonicalFactsPath -Force
+            if (Test-Path -LiteralPath $CanonicalFactsPath) {
+                Clear-ReadOnlyAttribute $localFacts
+                Remove-Item -LiteralPath $localFacts -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            Write-Verbose "Could not migrate legacy worktree facts $localFacts ($_)"
+        }
     }
 }
 
@@ -1028,7 +1220,11 @@ function Ensure-WorktreeFactsMigrated([string]$CheckoutRoot, [string]$CanonicalR
 if ($Slot -and $Branch) { Stop-WithError "Cannot use -Slot and -Branch together." }
 if ($Facts -and $WithFacts) { Stop-WithError "Cannot use -Facts and -WithFacts together." }
 if ($AutoDraft -and $Command -ne 'save') { Stop-WithError "-AutoDraft is only supported with 'save'." }
-if ($WithFacts -and $Command -ne 'save') { Stop-WithError "-WithFacts is only supported with 'save'." }
+if ($DiscardDraft -and $Command -ne 'edit') { Stop-WithError "-DiscardDraft is only supported with 'edit'." }
+if ($DiscardDraft -and $Prev) { Stop-WithError "Cannot use -DiscardDraft and -Prev together." }
+if ($WithFacts -and $Command -notin @('save', 'edit')) { Stop-WithError "-WithFacts is only supported with 'save' or 'edit -DiscardDraft'." }
+if ($WithFacts -and $Command -eq 'edit' -and -not $DiscardDraft) { Stop-WithError "-WithFacts with 'edit' requires -DiscardDraft." }
+if ($SkipAccuracy -and $Command -notin @('check', 'save')) { Stop-WithError "-SkipAccuracy is only supported with 'check' or 'save'." }
 if ($Prev -and $Command -ne 'edit') { Stop-WithError "-Prev is only supported with 'edit'." }
 
 $root = $null
@@ -1068,16 +1264,17 @@ $factsPath = if ($canonicalBase) { "$canonicalBase.facts.md" } else { $null }
 $factsDraftPath = if ($canonicalBase) { "$canonicalBase.facts.draft.md" } else { $null }
 $factsFileName = if ($factsPath) { Split-Path $factsPath -Leaf } else { $null }
 
-if ($root -and $canonicalRoot -and $factsPath -and $Command -ne 'list') {
-    Ensure-WorktreeFactsMigrated $root $canonicalRoot $factsPath
+# Keep `view` and `list` strictly read-only (never mutate disk during read-only inspection).
+if ($Command -notin @('list', 'view')) {
+    if ($root -and $canonicalRoot -and $factsPath) {
+        Ensure-WorktreeFactsMigrated $root $canonicalRoot $factsPath
+    }
+    Move-LegacyBackup $notePath
+    Move-LegacyBackup $factsPath
 }
 
 $targetPath = if ($Facts) { $factsPath } else { $notePath }
 $draftPath = if ($Facts) { $factsDraftPath } else { $noteDraftPath }
-if ($Command -ne 'list') {
-    Move-LegacyBackup $notePath
-    Move-LegacyBackup $factsPath
-}
 $prevPath = if ($targetPath) { (Get-BackupPaths $targetPath)[0] } else { $null }
 $kind = if ($Facts) { 'facts file' } else { 'note' }
 
@@ -1198,11 +1395,38 @@ switch ($Command) {
         }
         "Facts draft:  $factsDraftPath"
         if (Test-Path -LiteralPath $factsDraftPath) {
-            "Facts draft exists: yes (unsaved facts draft from an earlier wrap-up, written $((Get-Item -LiteralPath $factsDraftPath).LastWriteTime.ToString('yyyy-MM-dd HH:mm')))"
+            $fdrItem = Get-Item -LiteralPath $factsDraftPath
+            $fdrNewer = if (Test-Path -LiteralPath $factsPath) {
+                if ($fdrItem.LastWriteTimeUtc -gt (Get-Item -LiteralPath $factsPath).LastWriteTimeUtc) { ', NEWER than saved facts' } else { ', older than saved facts' }
+            } else { '' }
+            "Facts draft exists: yes (unsaved facts draft from an earlier wrap-up, written $($fdrItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))$fdrNewer)"
         }
     }
 
     'edit' {
+        if ($DiscardDraft) {
+            $toRemove = if ($WithFacts) {
+                @($noteDraftPath, $factsDraftPath)
+            } elseif ($Facts) {
+                @($factsDraftPath)
+            } else {
+                @($noteDraftPath)
+            }
+            $removed = @()
+            foreach ($p in $toRemove) {
+                if ($p -and (Test-Path -LiteralPath $p)) {
+                    Clear-ReadOnlyAttribute $p
+                    Remove-Item -LiteralPath $p -Force
+                    $removed += $p
+                }
+            }
+            if ($removed.Count -gt 0) {
+                "Discarded draft(s): $($removed -join ', ')"
+            } else {
+                "No draft to discard."
+            }
+            break
+        }
         New-Item -ItemType Directory -Force -Path $HandoffDir | Out-Null
         if ($Prev) {
             if (-not (Test-Path -LiteralPath $prevPath)) {
@@ -1276,9 +1500,9 @@ switch ($Command) {
                     $shownTotal = 0
                     foreach ($f in $hitTracked) {
                         if ($shownTotal -ge $MaxPreviewLines) { break }
-                        $diff = @(Invoke-Git $root @('-c', 'core.quotepath=off', 'diff', '--cached', '-U3', '--no-color', '--no-ext-diff', '--', ":(literal)$f"))
-                        if (-not $diff) {
-                            $diff = @(Invoke-Git $root @('-c', 'core.quotepath=off', 'diff', '-U3', '--no-color', '--no-ext-diff', '--', ":(literal)$f"))
+                        $diff = Invoke-GitLines $root @('-c', 'core.quotepath=off', 'diff', '--cached', '-U3', '--no-color', '--no-ext-diff', '--', ":(literal)$f")
+                        if ($diff.Count -eq 0) {
+                            $diff = Invoke-GitLines $root @('-c', 'core.quotepath=off', 'diff', '-U3', '--no-color', '--no-ext-diff', '--', ":(literal)$f")
                         }
                         $budget = [Math]::Min($MaxPreviewPerFile, $MaxPreviewLines - $shownTotal)
                         $take = [Math]::Min($budget, $diff.Count)
@@ -1296,8 +1520,10 @@ switch ($Command) {
 
         if ($since.Sha) {
             $base = $since.Sha
-            $hist = if ($since.Sha -eq $since.Head -or $since.Ancestor) { 'OK' }
+            # Aligned with `info`: check HEAD unchanged -> BranchSwitched -> Ancestor -> Descendant -> Rewritten.
+            $hist = if ($since.Sha -eq $since.Head) { 'OK' }
                 elseif ($since.BranchSwitched) { "BRANCH SWITCHED ($($since.SavedBranch) -> $($since.CurrentBranch): +$($since.Ahead)/-$($since.Behind))" }
+                elseif ($since.Ancestor) { 'OK' }
                 elseif ($since.Descendant) { "BEHIND ($($since.Behind) commit(s) behind saved commit)" }
                 else { 'REWRITTEN (diff is against the saved commit, which is no longer in the branch history)' }
             "Base:     $($base.Substring(0, 12)) (note saved $($noteInfo.Saved)); History: $hist"
@@ -1310,14 +1536,14 @@ switch ($Command) {
         }
 
         $aheadLog = if (-not $base) {
-            @(Invoke-Git $root @('log', '--oneline', '--no-decorate', 'HEAD'))
+            Invoke-GitLines $root @('log', '--oneline', '--no-decorate', 'HEAD')
         } elseif ($base -ne $since.Head) {
-            @(Invoke-Git $root @('log', '--oneline', '--no-decorate', "$base..HEAD"))
-        } else { @() }
+            Invoke-GitLines $root @('log', '--oneline', '--no-decorate', "$base..HEAD")
+        } else { [string[]]@() }
 
         $behindLog = if ($base -and $base -ne $since.Head -and $since.Behind -gt 0) {
-            @(Invoke-Git $root @('log', '--oneline', '--no-decorate', "HEAD..$base"))
-        } else { @() }
+            Invoke-GitLines $root @('log', '--oneline', '--no-decorate', "HEAD..$base")
+        } else { [string[]]@() }
 
         if ($aheadLog.Count -eq 0 -and $behindLog.Count -eq 0) {
             "Commits since save: none"
@@ -1336,7 +1562,7 @@ switch ($Command) {
             }
         }
 
-        $diffBase = if ($base) { $base } else { '4b825dc642cb6eb9a060e54bf8d69288fbee4904' }
+        $diffBase = if ($base) { $base } else { Get-EmptyTreeHash $root }
         $num = Get-NumStat $root $diffBase
         $untracked = @(Get-Untracked $root)
         $total = $num.Count + $untracked.Count
@@ -1362,7 +1588,7 @@ switch ($Command) {
                         "...total preview limit ($MaxPreviewLines lines) reached; open remaining files directly"
                         break
                     }
-                    $diff = @(Invoke-Git $root @('-c', 'core.quotepath=off', 'diff', '-U3', '--no-color', '--no-ext-diff', $diffBase, '--', ":(literal)$f"))
+                    $diff = Invoke-GitLines $root @('-c', 'core.quotepath=off', 'diff', '-U3', '--no-color', '--no-ext-diff', $diffBase, '--', ":(literal)$f")
                     $budget = [Math]::Min($MaxPreviewPerFile, $MaxPreviewLines - $shownTotal)
                     $take = [Math]::Min($budget, $diff.Count)
                     if ($take -gt 0) {
@@ -1394,16 +1620,20 @@ switch ($Command) {
         }
         $warn = $blocked.Count -gt 0 -or $d.Lines -gt $WarnLines
         if (-not $Facts -and -not $d.Problems) {
-            $prevInfo = if ($notePath -and (Test-Path -LiteralPath $notePath)) { Read-Note $notePath } else { $null }
-            $acc = Get-NoteAccuracy $root $d.Body $prevInfo
-            if (-not $acc.Available) {
-                "Accuracy: skipped (not a git repo)"
-            } elseif ($acc.Warnings.Count -eq 0) {
-                "Accuracy: OK (file list matches $($acc.Baseline))"
+            if ($SkipAccuracy) {
+                "Accuracy: skipped (-SkipAccuracy)"
             } else {
-                "Accuracy: $($acc.Warnings.Count) warning(s) - compared with $($acc.Baseline):"
-                $acc.Warnings | ForEach-Object { " - $_" }
-                $warn = $true
+                $prevInfo = if ($notePath -and (Test-Path -LiteralPath $notePath)) { Read-Note $notePath } else { $null }
+                $acc = Get-NoteAccuracy $root $d.Body $prevInfo
+                if (-not $acc.Available) {
+                    "Accuracy: skipped (not a git repo)"
+                } elseif ($acc.Warnings.Count -eq 0) {
+                    "Accuracy: OK (file list matches $($acc.Baseline))"
+                } else {
+                    "Accuracy: $($acc.Warnings.Count) warning(s) - compared with $($acc.Baseline):"
+                    $acc.Warnings | ForEach-Object { " - $_" }
+                    $warn = $true
+                }
             }
         }
         if ($d.Problems) {
@@ -1423,7 +1653,7 @@ switch ($Command) {
                 @($git.Changes | Select-Object -First 25 | ForEach-Object { "- ``$($_.TrimEnd())``" })
             } else { @('- None') }
             $recentCommits = if ($git.IsGit -and $git.HeadSha) {
-                $cl = @(Invoke-Git $root @('log', '-5', '--oneline', '--no-decorate'))
+                $cl = Invoke-GitLines $root @('log', '-5', '--oneline', '--no-decorate')
                 if ($cl.Count -gt 0) { @($cl | ForEach-Object { "- Recent commit: $_" }) } else { @('- None') }
             } else { @('- None') }
             $autoBody = @(
@@ -1456,6 +1686,7 @@ switch ($Command) {
             $tmp = Write-TempFile $noteAutoDraftPath $doc.Content
             try {
                 if (Test-Path -LiteralPath $noteAutoDraftPath) {
+                    Clear-ReadOnlyAttribute $noteAutoDraftPath
                     try {
                         [IO.File]::Replace($tmp, $noteAutoDraftPath, $null, $true)
                     } catch {
@@ -1479,18 +1710,19 @@ switch ($Command) {
             Assert-RepoMatch $factsPath $true $root $canonicalRoot
 
             if ($ExpectedHash) {
-                $parts = $ExpectedHash -split '[:,]'
-                $expNote = $parts[0].Trim()
-                $expFacts = if ($parts.Count -ge 2) { $parts[1].Trim() } else { $null }
+                $parts = @($ExpectedHash -split '[:,]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                if ($parts.Count -lt 2) {
+                    Stop-WithError "save -WithFacts with -ExpectedHash requires '<noteHash>:<factsHash>' (use NONE if a file does not exist yet)."
+                }
+                $expNote = $parts[0]
+                $expFacts = $parts[1]
                 $curNote = if (Test-Path -LiteralPath $notePath) { Get-FileSha256 $notePath } else { 'NONE' }
-                if ($expNote -and -not [string]::Equals($curNote, $expNote, [StringComparison]::OrdinalIgnoreCase)) {
+                if (-not [string]::Equals($curNote, $expNote, [StringComparison]::OrdinalIgnoreCase)) {
                     Stop-WithError "Concurrent modification detected on note: expected hash '$expNote', current is '$curNote'. Run info and re-read before saving."
                 }
-                if ($expFacts) {
-                    $curFacts = if (Test-Path -LiteralPath $factsPath) { Get-FileSha256 $factsPath } else { 'NONE' }
-                    if (-not [string]::Equals($curFacts, $expFacts, [StringComparison]::OrdinalIgnoreCase)) {
-                        Stop-WithError "Concurrent modification detected on facts file: expected hash '$expFacts', current is '$curFacts'. Run info and re-read before saving."
-                    }
+                $curFacts = if (Test-Path -LiteralPath $factsPath) { Get-FileSha256 $factsPath } else { 'NONE' }
+                if (-not [string]::Equals($curFacts, $expFacts, [StringComparison]::OrdinalIgnoreCase)) {
+                    Stop-WithError "Concurrent modification detected on facts file: expected hash '$expFacts', current is '$curFacts'. Run info and re-read before saving."
                 }
             }
 
@@ -1627,14 +1859,21 @@ switch ($Command) {
                 if ($noteObj -and $noteObj.FactsFile) {
                     Join-Path $HandoffDir $noteObj.FactsFile
                 } else {
-                    ($full -replace '(?:--[^\\/.]+)?\.md$', '.facts.md')
+                    $parsedName = Split-NoteFileName (Split-Path -Leaf $full)
+                    Join-Path (Split-Path -Parent $full) "$($parsedName.Base).facts.md"
                 }
             } else {
                 $full
             }
         } else {
-            Assert-RepoMatch $targetPath ([bool]$Facts) $root $canonicalRoot
-            $targetPath
+            # Strictly read-only: if canonical facts doesn't exist yet on a worktree, fall back in-memory to legacy local facts.
+            $resolvedTarget = $targetPath
+            if ($Facts -and -not (Test-Path -LiteralPath $resolvedTarget) -and $root -and $canonicalRoot -and -not [string]::Equals($canonicalRoot, $root, [StringComparison]::OrdinalIgnoreCase)) {
+                $localFacts = "$(Get-BasePath $root).facts.md"
+                if (Test-Path -LiteralPath $localFacts) { $resolvedTarget = $localFacts }
+            }
+            Assert-RepoMatch $resolvedTarget ([bool]$Facts) $root $canonicalRoot
+            $resolvedTarget
         }
         if (-not (Test-Path -LiteralPath $target)) { Stop-WithError "No saved $kind found: $target" }
         $item = Get-Item -LiteralPath $target
@@ -1643,10 +1882,20 @@ switch ($Command) {
         if (-not $Facts -and $target -notmatch '\.facts\.md$') {
             $linkedFacts = $null
             if (-not $Note) {
-                if (Test-Path -LiteralPath $factsPath) { $linkedFacts = $factsPath }
+                if (Test-Path -LiteralPath $factsPath) {
+                    $linkedFacts = $factsPath
+                } elseif ($root -and $canonicalRoot -and -not [string]::Equals($canonicalRoot, $root, [StringComparison]::OrdinalIgnoreCase)) {
+                    $localFacts = "$(Get-BasePath $root).facts.md"
+                    if (Test-Path -LiteralPath $localFacts) { $linkedFacts = $localFacts }
+                }
             } else {
                 $ni = Read-Note $target
-                $cand = if ($ni.FactsFile) { Join-Path $HandoffDir $ni.FactsFile } else { $target -replace '(?:--[^\\/.]+)?\.md$', '.facts.md' }
+                $cand = if ($ni.FactsFile) {
+                    Join-Path $HandoffDir $ni.FactsFile
+                } else {
+                    $parsedName = Split-NoteFileName (Split-Path -Leaf $target)
+                    Join-Path (Split-Path -Parent $target) "$($parsedName.Base).facts.md"
+                }
                 if (Test-Path -LiteralPath $cand) { $linkedFacts = $cand }
             }
             if ($linkedFacts) { "Facts:    $linkedFacts" }
@@ -1665,16 +1914,17 @@ switch ($Command) {
         $coveredFacts = @{}
         foreach ($n in $notes) {
             $noteInfo = Read-Note $n.FullName
+            $parsedName = Split-NoteFileName $n.Name
             $here = if ($root -and $noteInfo.Root -and [string]::Equals($noteInfo.Root, $root, [StringComparison]::OrdinalIgnoreCase)) { ' <- current repo' } else { '' }
             $slotLabel = if ($noteInfo.Slot) {
                 " [slot: $($noteInfo.Slot)]"
-            } elseif ($n.Name -match '--([^.]+)\.md$') {
-                " [slot: $($Matches[1])]"
+            } elseif ($parsedName.Slot) {
+                " [slot: $($parsedName.Slot)]"
             } else { '' }
             $linkedFactsPath = if ($noteInfo.FactsFile) {
                 Join-Path $HandoffDir $noteInfo.FactsFile
             } else {
-                $n.FullName -replace '(?:--[^\\/.]+)?\.md$', '.facts.md'
+                Join-Path $HandoffDir "$($parsedName.Base).facts.md"
             }
             $hasFacts = ''
             if (Test-Path -LiteralPath $linkedFactsPath) {

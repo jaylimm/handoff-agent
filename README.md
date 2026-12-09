@@ -30,13 +30,13 @@ handoff-agent/
 │   │   └── scripts/handoff.ps1          # core 7-command helper script
 │   ├── handoff-edit/
 │   │   ├── SKILL.md                     # /handoff-edit <change>
-│   │   └── scripts/handoff.ps1          # forwarder (installer replaces with standalone copy)
+│   │   └── scripts/handoff.ps1          # standalone synced copy
 │   ├── handoff-view/
 │   │   ├── SKILL.md                     # /handoff-view [facts]
-│   │   └── scripts/handoff.ps1          # forwarder (installer replaces with standalone copy)
+│   │   └── scripts/handoff.ps1          # standalone synced copy
 │   └── handoff-resume/
 │       ├── SKILL.md                     # /handoff-resume
-│       └── scripts/handoff.ps1          # forwarder (installer replaces with standalone copy)
+│       └── scripts/handoff.ps1          # standalone synced copy
 ├── tests/                               # automated PS 5.1 + PS 7 test suite
 └── .github/workflows/ci.yml             # Windows CI (PS 5.1 & PS 7)
 ```
@@ -56,7 +56,7 @@ handoff-agent/
 Want your AI tool to set it up for you? Copy this prompt and paste it into a chat in VS Code Copilot, Copilot CLI, Antigravity, Claude Code, or Codex:
 
 ```text
-Install https://github.com/jaylimm/handoff-agent on this Windows PC: clone it to %USERPROFILE%\handoff-agent (or git pull if it already exists), run install.ps1 from that folder, then run install.ps1 -Doctor and tell me which tools it installed for and any warnings.
+Install https://github.com/jaylimm/handoff-agent on this Windows PC: clone it to %USERPROFILE%\handoff-agent (or git pull if it already exists), run powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 from that folder, then run powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Doctor and tell me which tools it installed for and any warnings.
 ```
 
 > [!TIP]
@@ -91,14 +91,15 @@ The step-by-step manual install. Do this once per PC, in a normal PowerShell win
    Optional installer flags:
    - `-WhatIf` — preview every change without writing or deleting anything.
    - `-Tools Antigravity, 'Claude Code'` — target specific tools only (accepts aliases like `agy`, `claude`, `vscode`, `vscode-insiders`, `copilot`, `codex`).
-   - `-WithHooks` — opt in to lifecycle hooks (Antigravity 0-token `SessionStart` UI reminder; Claude Code `PreCompact` safety `.auto-draft.md` snapshot). Once enabled, later updates keep them on; `-Uninstall` removes them. Disable at runtime any time with `HANDOFF_HOOKS=0`.
-   - `-Doctor` — read-only health check for PowerShell, git, `HANDOFF_DIR`, installed copies, hooks, and stale/duplicate files.
-   - `-Uninstall` — remove installed skills, agents, plugin bundle, and wired hooks (saved notes and facts are always kept).
+   - `-WithHooks` — opt in to lifecycle hooks (Antigravity 0-token `SessionStart` UI reminder; Claude Code `PreCompact` safety `.auto-draft.md` snapshot). Once enabled, later updates keep them on automatically. Disable at runtime any time with `HANDOFF_HOOKS=0`.
+   - `-WithoutHooks` — disable previously enabled hooks (sets Antigravity `hooks.json` `enabled: false` and unwires Claude `settings.json` hooks) while keeping skills and agents installed. Cannot be combined with `-WithHooks`.
+   - `-Doctor` — read-only health check for PowerShell, git, `HANDOFF_DIR` writability, detected tools, installed copies, hook freshness, in-repo script parity, and stale/duplicate files.
+   - `-Uninstall` — remove installed skills, agents, plugin bundle, and wired hooks (saved notes and facts are always kept; with `-Tools`, shared `%USERPROFILE%\.agents\skills` are preserved if another installed tool still needs them).
 4. **Fully restart each tool.**
 5. **Open a project** (Antigravity: pick it from the **No Project** menu) and start a new chat.
 6. **Check it works:** type `/handoff` (Codex: `$handoff`). You should see `handoff-save`, `handoff-edit`, `handoff-view`, and `handoff-resume`, each **once**.
 
-**Update:** run `git pull`, then re-run `.\install.ps1` (add `-WithHooks` if you use hooks).
+**Update:** run `git pull`, then re-run `.\install.ps1` (previously enabled hooks stay on automatically; pass `-WithHooks` to enable them or `-WithoutHooks` to disable them).
 
 All tools share one external notes folder, so a note saved in one tool can be resumed in another:
 
@@ -113,7 +114,7 @@ All tools share one external notes folder, so a note saved in one tool can be re
 
 The installer automatically cleans up legacy v0.1 copies in `%USERPROFILE%\.copilot\skills\handoff-*` and legacy v0.2 loose Antigravity files in `%USERPROFILE%\.gemini\config\skills\handoff-*` and `%USERPROFILE%\.gemini\config\agents\handoff.md` so commands never appear twice.
 
-**VS Code alternative:** Command Palette -> **Chat: Install Plugin from Source** -> `https://github.com/jaylimm/handoff-agent` -> **User**. Use either the plugin or the installer for VS Code, not both, or each command appears twice.
+**Plugin install alternative:** In VS Code, use Command Palette -> **Chat: Install Plugin from Source** -> `https://github.com/jaylimm/handoff-agent` -> **User** (`.claude-plugin/plugin.json` is also included for Claude Code plugin loaders). Use either direct plugin installation or `install.ps1` for a given tool, not both, or commands may appear twice.
 
 ## Command Reference
 
@@ -121,15 +122,15 @@ All four skills use `disable-model-invocation: true`, so they are triggered expl
 
 | Command | What it does |
 |---|---|
-| `/handoff-save [focus]` | Drafts a fresh session note (optionally focused on a next goal, or scoped to `-Slot <name>` / `-Branch`) plus proposed project facts updates, displays clickable **Save / Save note only / Cancel** buttons, and saves atomically. |
-| `/handoff-edit <change>` | Changes only what you ask in the note or facts (or restores the prior backup via `edit -Prev`), shows the diff with clickable **Save / Cancel** buttons. |
+| `/handoff-save [focus]` | Drafts a fresh session note (optionally focused on a next goal, or scoped to `-Slot <name>` / `-Branch`) plus proposed project facts updates, ends the preview with `⚠️ DRAFT NOT SAVED YET`, displays clickable **Save / Save note only / Edit draft / Cancel** buttons (or clear reply fallback if buttons don't render), cleans up drafts via `edit -DiscardDraft` on Cancel, and saves atomically. |
+| `/handoff-edit <change>` | Changes only what you ask in the note or facts (passing `-SkipAccuracy` for targeted edits, or restoring the prior backup via `edit -Prev`), shows the diff with `⚠️ EDIT NOT SAVED YET` and clickable **Save / Edit draft / Cancel** buttons. |
 | `/handoff-view [facts]` | Shows this project's saved note (or shared facts file, or a slot/branch note) verbatim, read-only. |
-| `/handoff-resume` | Reads the note and shared facts, checks git/worktree drift (and handles non-git/0-commit repos cleanly), summarizes, and offers clickable **Continue with Step 1 / Run verification check first / Adjust priorities** buttons. |
-| `@Handoff <request>` | Plain-language agent for all of the above, plus listing notes across all projects and deleting a note (with cleanup of `.prev*`/`.draft.md`/`.auto-draft.md`) after confirmation. VS Code (with a **Continue in Agent** button) and Antigravity only. |
+| `/handoff-resume` | Reads the note and shared facts, checks for unconfirmed drafts (including a first-time draft before any saved note exists), checks git/worktree drift (handling non-git/0-commit repos cleanly), summarizes, and offers clickable **Continue with Step 1 / Run verification check first / Review the unsaved draft first / Let me adjust priorities** buttons. |
+| `@Handoff <request>` | Plain-language agent for all of the above, plus listing notes across all projects and deleting a note (with cleanup of `.prev*`/`.draft.md`/`.auto-draft.md`) after confirmation. VS Code (includes a static **Continue in Agent** button for continuing after resume) and Antigravity only. |
 
 **Per tool:** VS Code, VS Code Insiders, Copilot CLI, Antigravity, and Claude Code use `/handoff-save`, etc. Codex uses `$handoff-save` (or `/skills`).
 
-Each installed skill contains its own standalone copy of `scripts\handoff.ps1` (invoked as `powershell -NoProfile -ExecutionPolicy Bypass -File "<skill folder>/scripts/handoff.ps1" <command>`), keeping the helper lean at 7 commands (`info`, `check`, `edit`, `save`, `changes`, `list`, `view`). For detailed CLI options (`-Slot`, `-Branch`, `-WithFacts`, `-Prev`, `-AutoDraft`, `-AllowSecret`, `-ExpectedHash`, `-Focus`, `-Tool`), run `Get-Help .\skills\handoff-save\scripts\handoff.ps1 -Detailed`.
+Each installed skill contains its own standalone copy of `scripts\handoff.ps1` (invoked as `powershell -NoProfile -ExecutionPolicy Bypass -File "<skill folder>/scripts/handoff.ps1" <command>`), keeping the helper lean at 7 commands (`info`, `check`, `edit`, `save`, `changes`, `list`, `view`). For detailed CLI options (`-Slot`, `-Branch`, `-WithFacts`, `-Prev`, `-DiscardDraft`, `-SkipAccuracy`, `-AutoDraft`, `-AllowSecret`, `-ExpectedHash`, `-Focus`, `-Tool`), run `Get-Help .\skills\handoff-save\scripts\handoff.ps1 -Detailed`.
 
 ## Note & Facts Format
 

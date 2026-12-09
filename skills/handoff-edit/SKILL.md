@@ -41,15 +41,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill folder>/scripts/hand
 3. Run `edit` (note), `edit -Facts` (facts), `edit -Prev` (restore previous note), or `edit -Facts -Prev` (restore previous facts) — adding `-Slot`/`-Branch` when editing a slot note.
    - **Legacy note layout** error -> tell the user to run `/handoff-save` once to migrate it, then edit. Stop.
 4. Apply only the requested change in that draft file (unless restoring `-Prev` as-is). If the request is ambiguous (e.g., multiple lines could match), ask which one.
-5. Run `check` (or `check -Facts`, plus `-Slot`/`-Branch` if used) and fix any `NOT SAVABLE` errors. Show what changed (`- removed` / `+ added` lines) plus any warnings (and any masked `[id=xxxxxx]` possible secrets — never print unmasked values).
+5. Run `check` (add `-SkipAccuracy` when editing a note unless the requested change touches `## Modified Files & Key Changes`, so targeted edits obey "Change only what was asked"; or run `check -Facts`, plus `-Slot`/`-Branch` if used) and fix any `NOT SAVABLE` errors. Show what changed (`- removed` / `+ added` lines) plus any warnings (and any masked `[id=xxxxxx]` possible secrets — never print unmasked values).
    - End the preview with: `⚠️ EDIT NOT SAVED YET. Pick an option below. If no buttons appear, reply "save" or "cancel".`
-   - **Immediately invoke your host's interactive choice/button tool**, using the first one that exists in your tool list (`ask_question` in Antigravity, `AskUserQuestion` in Claude Code, `vscode_askQuestions` or `ask_user` in VS Code Copilot, `request_user_input` in Codex, `ask_user` in Copilot CLI; search for it first if tools are deferred; fall back to a chat prompt only if none exists) with:
-     1. `Save changes (Recommended)`
-     2. `Cancel (discard draft)`
-   - If the user picks "Other" to request more edits, apply them, re-run `check`, and show the buttons again.
+   - **Immediately invoke your host's interactive choice/button tool**, using the first one that exists in your tool list (`ask_question` in Antigravity, `AskUserQuestion` in Claude Code, `vscode_askQuestions` [enable freeform input when supported] or `ask_user` in VS Code Copilot, `request_user_input` in Codex, `ask_user` in Copilot CLI; search for it first if tools are deferred; fall back to a chat prompt only if none exists):
+     - **When NO secrets were flagged:**
+       1. `Save changes (Recommended)`
+       2. `Edit draft / request changes`
+       3. `Cancel (discard draft)`
+     - **When `check` flagged POSSIBLE SECRETS (`[id=xxxxxx]`):**
+       1. `Remove flagged secrets & re-check (Recommended)`
+       2. `Save changes keeping flagged [id]` *(list exact `[id=xxxxxx]` values in the question)*
+       3. `Edit draft / request changes`
+       4. `Cancel (discard draft)`
+   - If the user picks `Edit draft / request changes` or free-text "Other", ask what to adjust (if not already provided), apply edits, re-run `check`, and show the buttons again.
 6. **Execute the user's choice:**
-   - **`Save changes`:** Run `save` (passing `-Slot`/`-Branch` and `-ExpectedHash <Note hash>`) or `save -Facts` (passing `-ExpectedHash <Facts hash>`), using the exact hash from `info` (including `NONE`).
-     - If `save` exits with code `2` (**POSSIBLE SECRETS**), show the masked `[id=xxxxxx]` list and ask via buttons whether to remove them (recommended) or pass `-AllowSecret <id>` ONLY for the specific confirmed ID(s).
+   - **`Save changes` (or `Save changes keeping flagged [id]`):** Run `save` (passing `-Slot`/`-Branch`, `-ExpectedHash <Note hash>`, `-SkipAccuracy` if not editing `Modified Files & Key Changes`, and `-AllowSecret <id1,id2>` ONLY for exact ID(s) confirmed in step 5) or `save -Facts` (passing `-ExpectedHash <Facts hash>` and any confirmed `-AllowSecret <id1,id2>`), using the exact hash from `info` (including `NONE`).
+     - If `save` still exits with code `2` (**POSSIBLE SECRETS**), show the masked `[id=xxxxxx]` list and ask via buttons whether to remove them (recommended) or pass `-AllowSecret <id>` ONLY for the specific confirmed ID(s).
      - If `save` reports a hash mismatch (concurrent edit), re-run `info`, inspect the newer file, re-apply, and confirm again.
-   - **`Cancel (discard draft)`:** Immediately delete the temporary draft file so no stale draft remains, reply `"Edit cancelled; temporary draft removed."`, and stop.
+   - **`Remove flagged secrets & re-check`:** Redact/remove the flagged secret(s) from the draft, re-run `check`, and return to step 5.
+   - **`Cancel (discard draft)`:** Run `edit -DiscardDraft` (adding `-Facts` when editing facts, plus `-Slot`/`-Branch` if used) so the helper script removes the temporary draft file cleanly without ad-hoc shell deletion outside the workspace. Reply `"Edit cancelled; temporary draft removed."` and stop.
 7. Report the saved path in one line, starting with `✅ Saved`.
