@@ -144,7 +144,7 @@ Describe 'handoff.ps1 - Security & Secrets' {
             ) -join "`n"
             Write-Utf8NoBom -Path $draftPath -Content $body
 
-            $blocked = Invoke-Handoff -Sandbox $sb -Arguments @('save')
+            $blocked = Invoke-Handoff -Sandbox $sb -Arguments @('save') -Subprocess
             Assert-Equal $blocked.ExitCode 2 "Expected exit 2 when secrets unallowed: $($blocked.Output)"
             Assert-FileNotExists $notePath
 
@@ -157,7 +157,7 @@ Describe 'handoff.ps1 - Security & Secrets' {
             Assert-FileNotExists $notePath
 
             # Allow both findings -> must succeed
-            $allowed = Invoke-Handoff -Sandbox $sb -Arguments @('save', '-AllowSecret', "$($ids[0]),$($ids[1])")
+            $allowed = Invoke-Handoff -Sandbox $sb -Arguments @('save', '-AllowSecret', "$($ids[0]),$($ids[1])") -Subprocess
             Assert-Equal $allowed.ExitCode 0 "Expected exit 0 when all findings allowlisted: $($allowed.Output)"
             Assert-FileExists $notePath
         } finally {
@@ -929,7 +929,7 @@ Describe 'handoff.ps1 - Concurrency, Backups & AutoDraft' {
             $notePath = Get-InfoField -Output $info.Output -Label 'Note'
 
             Write-Utf8NoBom -Path $draftPath -Content ((New-ValidNoteDraft) + "`n`n## Misc`n- stray section`n")
-            $bad = Invoke-Handoff -Sandbox $sb -Arguments @('save')
+            $bad = Invoke-Handoff -Sandbox $sb -Arguments @('save') -Subprocess
             Assert-Equal $bad.ExitCode 1 "Expected unknown section to be rejected: $($bad.Output)"
             Assert-Contains $bad.Output "unknown section '## Misc'"
 

@@ -297,6 +297,156 @@ function Invoke-TestGit {
     return $res
 }
 
+$script:SharedRunspace = $null
+$script:ScriptParamCache = @{}
+$script:CachedGitTemplateDir = $null
+
+function Get-SharedHandoffRunspace {
+    if ($null -eq $script:SharedRunspace -or $script:SharedRunspace.RunspaceStateInfo.State -ne 'Opened') {
+        $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+        $rs.Open()
+        $script:SharedRunspace = $rs
+    }
+    return $script:SharedRunspace
+}
+
+function Invoke-PowerShellScriptInRunspace {
+    param(
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [string[]]$ArgumentList = @(),
+        [string]$WorkingDirectory = (Get-Location).Path,
+        [hashtable]$Environment = @{}
+    )
+    $resolvedScript = (Resolve-Path -LiteralPath $ScriptPath).Path
+    if (-not $script:ScriptParamCache.ContainsKey($resolvedScript)) {
+        $cmdInfo = Get-Command -Name $resolvedScript -CommandType ExternalScript
+        $script:ScriptParamCache[$resolvedScript] = $cmdInfo.Parameters
+    }
+    $paramMap = $script:ScriptParamCache[$resolvedScript]
+
+    $savedEnv = @{}
+    foreach ($k in $Environment.Keys) {
+        $savedEnv[$k] = [System.Environment]::GetEnvironmentVariable($k, 'Process')
+    }
+
+    $rs = Get-SharedHandoffRunspace
+    $ps = [System.Management.Automation.PowerShell]::Create()
+    $ps.Runspace = $rs
+    try {
+        foreach ($k in $Environment.Keys) {
+            if ($null -eq $Environment[$k]) {
+                [System.Environment]::SetEnvironmentVariable($k, $null, 'Process')
+            } else {
+                [System.Environment]::SetEnvironmentVariable($k, [string]$Environment[$k], 'Process')
+            }
+        }
+
+        $null = $ps.AddScript('param([string]$Dir) Set-Location -LiteralPath $Dir; $global:LASTEXITCODE = 0').AddArgument($WorkingDirectory)
+        $null = $ps.AddStatement().AddCommand($resolvedScript)
+
+        $arrayParams = [ordered]@{}
+        for ($i = 0; $i -lt $ArgumentList.Count; $i++) {
+            $tok = $ArgumentList[$i]
+            if ($null -ne $tok -and $tok -match '^-[A-Za-z][A-Za-z0-9]*$') {
+                $pName = $tok.Substring(1)
+                $pMeta = if ($paramMap.ContainsKey($pName)) { $paramMap[$pName] } else { $null }
+                if ($null -ne $pMeta -and $pMeta.SwitchParameter) {
+                    $null = $ps.AddParameter($pName)
+                } elseif ($null -ne $pMeta) {
+                    if ($i + 1 -lt $ArgumentList.Count) {
+                        $val = $ArgumentList[$i + 1]
+                        $i++
+                        if ($pMeta.ParameterType -eq [string[]]) {
+                            if (-not $arrayParams.Contains($pName)) {
+                                $arrayParams[$pName] = New-Object System.Collections.Generic.List[string]
+                            }
+                            $arrayParams[$pName].Add([string]$val)
+                        } elseif ($pMeta.ParameterType -eq [int]) {
+                            $parsedInt = 0
+                            if ([int]::TryParse([string]$val, [ref]$parsedInt)) {
+                                $null = $ps.AddParameter($pName, $parsedInt)
+                            } else {
+                                $null = $ps.AddParameter($pName, $val)
+                            }
+                        } else {
+                            $null = $ps.AddParameter($pName, $val)
+                        }
+                    } else {
+                        $null = $ps.AddParameter($pName)
+                    }
+                } else {
+                    $null = $ps.AddParameter($pName)
+                }
+            } else {
+                $null = $ps.AddArgument($tok)
+            }
+        }
+        foreach ($ap in $arrayParams.Keys) {
+            $null = $ps.AddParameter($ap, [string[]]$arrayParams[$ap].ToArray())
+        }
+
+        $exitCode = 0
+        $outLines = New-Object System.Collections.Generic.List[string]
+        $errLines = New-Object System.Collections.Generic.List[string]
+        try {
+            foreach ($item in $ps.Invoke()) {
+                if ($null -ne $item) { $outLines.Add("$item") }
+            }
+            $lastExit = $rs.SessionStateProxy.GetVariable('LASTEXITCODE')
+            if ($null -ne $lastExit -and [int]$lastExit -ne 0) {
+                $exitCode = [int]$lastExit
+            } elseif ($ps.HadErrors -or $ps.Streams.Error.Count -gt 0) {
+                $exitCode = 1
+            }
+            foreach ($er in $ps.Streams.Error) {
+                $errLines.Add("$er")
+            }
+        } catch {
+            $exitCode = 1
+            $errLines.Add("$_")
+        }
+
+        $stdout = if ($outLines.Count -gt 0) { ($outLines -join "`n") + "`n" } else { '' }
+        $stderr = if ($errLines.Count -gt 0) { ($errLines -join "`n") + "`n" } else { '' }
+        $combined = if ($stderr) {
+            if ($stdout) { "$stdout`n$stderr" } else { $stderr }
+        } else {
+            $stdout
+        }
+        return [pscustomobject]@{
+            ExitCode = $exitCode
+            StdOut   = $stdout
+            StdErr   = $stderr
+            Output   = $combined
+        }
+    } finally {
+        $ps.Dispose()
+        foreach ($k in $savedEnv.Keys) {
+            [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
+        }
+    }
+}
+
+function Get-CachedGitTemplateDir {
+    param([Parameter(Mandatory = $true)]$Sandbox)
+    if ($script:CachedGitTemplateDir -and (Test-Path -LiteralPath (Join-Path $script:CachedGitTemplateDir '.git\HEAD'))) {
+        return $script:CachedGitTemplateDir
+    }
+    $tplDir = Join-Path ([System.IO.Path]::GetTempPath()) "handoff-git-tpl-$PID"
+    if (Test-Path -LiteralPath $tplDir) { Remove-DirectorySafe -Path $tplDir }
+    New-Item -ItemType Directory -Force -Path $tplDir | Out-Null
+    $null = Invoke-TestGit -RepoDir $tplDir -GitArgs @('init') -Sandbox $Sandbox
+    $null = Invoke-TestGit -RepoDir $tplDir -GitArgs @('symbolic-ref', 'HEAD', 'refs/heads/main') -Sandbox $Sandbox
+    $cfgPath = Join-Path $tplDir '.git\config'
+    $cfgExtra = "`n[user]`n`tname = Test User`n`temail = test@example.com`n[commit]`n`tgpgsign = false`n[core]`n`tautocrlf = false`n`tquotepath = false`n"
+    [System.IO.File]::AppendAllText($cfgPath, $cfgExtra, (Get-Utf8NoBom))
+    Write-Utf8NoBom -Path (Join-Path $tplDir 'README.md') -Content "# Sample`n"
+    $null = Invoke-TestGit -RepoDir $tplDir -GitArgs @('add', 'README.md') -Sandbox $Sandbox
+    $null = Invoke-TestGit -RepoDir $tplDir -GitArgs @('commit', '-m', 'chore: initial commit') -Sandbox $Sandbox
+    $script:CachedGitTemplateDir = $tplDir
+    return $tplDir
+}
+
 function Initialize-TestGitRepo {
     param(
         [Parameter(Mandatory = $true)]$Sandbox,
@@ -308,13 +458,20 @@ function Initialize-TestGitRepo {
     if (-not (Test-Path -LiteralPath $RepoDir)) {
         New-Item -ItemType Directory -Force -Path $RepoDir | Out-Null
     }
+    if ($Branch -eq 'main' -and -not $NoCommit) {
+        $tpl = Get-CachedGitTemplateDir -Sandbox $Sandbox
+        Copy-Item -LiteralPath (Join-Path $tpl '.git') -Destination (Join-Path $RepoDir '.git') -Recurse -Force
+        Copy-Item -LiteralPath (Join-Path $tpl 'README.md') -Destination (Join-Path $RepoDir 'README.md') -Force
+        if ($RemoteUrl) {
+            $null = Invoke-TestGit -RepoDir $RepoDir -GitArgs @('remote', 'add', 'origin', $RemoteUrl) -Sandbox $Sandbox
+        }
+        return
+    }
     $null = Invoke-TestGit -RepoDir $RepoDir -GitArgs @('init') -Sandbox $Sandbox
     $null = Invoke-TestGit -RepoDir $RepoDir -GitArgs @('symbolic-ref', 'HEAD', "refs/heads/$Branch") -Sandbox $Sandbox
-    $null = Invoke-TestGit -RepoDir $RepoDir -GitArgs @('config', 'user.name', 'Test User') -Sandbox $Sandbox
-    $null = Invoke-TestGit -RepoDir $RepoDir -GitArgs @('config', 'user.email', 'test@example.com') -Sandbox $Sandbox
-    $null = Invoke-TestGit -RepoDir $RepoDir -GitArgs @('config', 'commit.gpgsign', 'false') -Sandbox $Sandbox
-    $null = Invoke-TestGit -RepoDir $RepoDir -GitArgs @('config', 'core.autocrlf', 'false') -Sandbox $Sandbox
-    $null = Invoke-TestGit -RepoDir $RepoDir -GitArgs @('config', 'core.quotepath', 'false') -Sandbox $Sandbox
+    $cfgPath = Join-Path $RepoDir '.git\config'
+    $cfgExtra = "`n[user]`n`tname = Test User`n`temail = test@example.com`n[commit]`n`tgpgsign = false`n[core]`n`tautocrlf = false`n`tquotepath = false`n"
+    [System.IO.File]::AppendAllText($cfgPath, $cfgExtra, (Get-Utf8NoBom))
     if ($RemoteUrl) {
         $null = Invoke-TestGit -RepoDir $RepoDir -GitArgs @('remote', 'add', 'origin', $RemoteUrl) -Sandbox $Sandbox
     }
@@ -332,10 +489,14 @@ function Invoke-Handoff {
         [string]$WorkingDirectory = $Sandbox.RepoDir,
         [string]$ScriptPath = (Join-Path (Get-HandoffRepoRoot) 'skills\handoff-save\scripts\handoff.ps1'),
         [hashtable]$ExtraEnv = @{},
-        [string]$PowerShellExe = (Get-CurrentPowerShellExe)
+        [string]$PowerShellExe = (Get-CurrentPowerShellExe),
+        [switch]$Subprocess
     )
     $envMap = New-SandboxEnv -Sandbox $Sandbox -ExtraEnv $ExtraEnv
-    return Invoke-PowerShellScript -ScriptPath $ScriptPath -ArgumentList $Arguments -WorkingDirectory $WorkingDirectory -Environment $envMap -PowerShellExe $PowerShellExe
+    if ($Subprocess -or ($PSBoundParameters.ContainsKey('PowerShellExe') -and -not [string]::Equals($PowerShellExe, (Get-CurrentPowerShellExe), [System.StringComparison]::OrdinalIgnoreCase))) {
+        return Invoke-PowerShellScript -ScriptPath $ScriptPath -ArgumentList $Arguments -WorkingDirectory $WorkingDirectory -Environment $envMap -PowerShellExe $PowerShellExe
+    }
+    return Invoke-PowerShellScriptInRunspace -ScriptPath $ScriptPath -ArgumentList $Arguments -WorkingDirectory $WorkingDirectory -Environment $envMap
 }
 
 function Get-InfoField {
