@@ -142,6 +142,7 @@ function New-SandboxEnv {
         HOMEPATH           = $homePath
         APPDATA            = $Sandbox.AppData
         LOCALAPPDATA       = $Sandbox.LocalAppData
+        PSModuleAnalysisCachePath = (Join-Path $Sandbox.LocalAppData 'ModuleAnalysisCache')
         GIT_CONFIG_GLOBAL  = $Sandbox.GitConfig
         GIT_CONFIG_NOSYSTEM = '1'
         GIT_AUTHOR_NAME    = 'Test User'

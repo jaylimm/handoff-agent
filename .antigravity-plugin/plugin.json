@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "handoff-agent",
   "displayName": "Handoff",
-  "description": "Per-project session handoff notes with a worktree-shared project facts file: save where you stopped with 1-click confirmation, edit or view notes, and resume in a new chat without polluting your repo.",
+  "description": "Per-project session handoff notes with a worktree-shared project facts file: auto-save and inspect where you stopped, edit selectively, and load compact context in a new chat without polluting your repo.",
   "version": "0.3.0",
   "suggestedPrompts": [
     "Wrap up this session and save a handoff note",

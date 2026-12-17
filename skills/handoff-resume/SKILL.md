@@ -1,6 +1,6 @@
 ---
 name: handoff-resume
-description: "Slash command /handoff-resume [optional -Slot <name> or -Branch] (Codex: $handoff-resume): read the current project's saved handoff note and shared facts, check git drift, summarize, and ask via clickable buttons before continuing."
+description: "Slash command /handoff-resume [optional -Slot <name> or -Branch] (Codex: $handoff-resume): load the current project's saved handoff note and shared facts, check git drift, and present a compact context readout without asking for decisions or starting work."
 disable-model-invocation: true
 ---
 
@@ -17,41 +17,33 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill folder>/scripts/hand
 ## Rules
 
 - **Zero repo pollution:** NEVER create, edit, or suggest `agent.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, or any handoff file inside the user's project repository.
-- Don't start modifying code until the user confirms via the buttons or reply.
+- **Context-only load (passive):** The handoff note is strictly a detailed, compact briefing for this session to understand project state and history. Do **NOT** modify files, do **NOT** run build/test/repro commands from the note, do **NOT** invoke interactive choice/button tools (`ask_question`, `AskUserQuestion`, `vscode_askQuestions`, `ask_user`, `request_user_input`), and do **NOT** ask the user to make decisions, confirm Step 1, or choose what to do next. Users will decide and state their own next instruction.
 
 ## Steps
 
 1. Run `info` (pass `-Slot <name>` or `-Branch` if the user asked to resume a specific slot or branch note).
-   - **Note exists: no** -> tell the user there is no saved note for this repo (show the path). Run `list` (in case slots exist or the folder was moved/renamed), show the result, ask what to work on, and stop.
-   - **Repo match: NO or UNKNOWN** -> don't load it. Tell the user which repo the note belongs to and stop.
-   - **Draft exists: yes** or **Facts draft exists: yes** -> mention there is an unsaved draft from an earlier wrap-up (with its `written` time); don't treat it as the saved note or facts. If it says **NEWER than saved note**, warn prominently: `⚠️ The last /handoff-save was never confirmed — the saved note is older than that draft.` (The plain `Draft:` / `Facts draft:` path lines alone do NOT mean a draft exists.)
-   - **Auto-draft exists: yes** -> if shown, mention there is a newer pre-compaction safety snapshot (path + timestamp) in case the user wants to inspect unsaved context from it; don't silently treat it as the approved note.
+   - **Note exists: no** -> state that there is no saved note for this repo (show the path), run `list` (in case slots exist or the folder was moved/renamed), show the result, and stop.
+   - **Repo match: NO or UNKNOWN** -> don't load it. State which repo the note belongs to and stop.
+   - **Draft exists: yes** or **Facts draft exists: yes** -> note neutrally that an unsaved draft exists (with its `written` time; if `NEWER than saved note`, include `⚠️ Note: an unsaved draft exists that is newer than the saved note`); don't treat it as the saved note or facts. (Plain `Draft:` / `Facts draft:` path lines alone do NOT mean a draft exists.)
+   - **Auto-draft exists: yes** -> if shown, note neutrally that a newer pre-compaction safety snapshot exists (path + timestamp); don't treat it as the saved note.
 
 2. Read the file at the **Note** path, and the file at the **Facts** path if it exists. Read nothing else from the handoff folder (no `.prev*.md` backups, no `.facts.archive.md`, no other projects) unless the user asks.
    - If the user pasted a timestamped summary in this message and it conflicts with the saved note, the newer timestamp wins.
 
 3. **Check the note against the repo**, using the `info` output:
-   - **Not a git repo** (`Branch now: (not a git repo)`) -> state that this folder is not a git repo so automatic git drift checks aren't available, and proceed cleanly from the note (if needed, `changes` exits 0 safely without crashing).
-   - **0 commits yet** (`(no commits yet)`) -> run `changes` (which safely compares current uncommitted files against the saved header) and report only differences relevant to step 1.
-   - **Since save: HEAD unchanged** AND **Worktree: unchanged since save** -> files on disk match the save (including uncommitted work in the header). Trust the note; don't reopen source files just to verify it. Say `"Repo unchanged since the handoff."` *(Note: gitignored files such as `.env` are not fingerprinted.)*
+   - **Not a git repo** (`Branch now: (not a git repo)`) -> note that this folder is not a git repo so automatic git drift checks aren't available.
+   - **0 commits yet** (`(no commits yet)`) -> run `changes` (which safely compares current uncommitted files against the saved header) and note relevant differences.
+   - **Since save: HEAD unchanged** AND **Worktree: unchanged since save** -> files on disk match the save (including uncommitted work in the header). Trust the note; don't reopen source files just to verify it. State `"Repo unchanged since the handoff."` *(Note: gitignored files such as `.env` are not fingerprinted.)*
    - **Otherwise** (commits ahead/behind, branch switch, `History: REWRITTEN`, `Worktree: changed`, or `UNKNOWN`) -> run `changes` (passing `-Slot`/`-Branch` if used). If any changed file is listed under **Modified Files & Key Changes**, run `changes -Preview`.
-     - Clearly distinguish a **branch switch** (`<savedBranch> -> <currentBranch>: +A/-B`), **backward reset / behind commits**, and a same-branch **history rewrite** (rebase/amend/force-push — warn that commit references in the note may be stale).
-     - Report only differences that matter for step 1. Open a source file only if step 1 needs it.
-   - **Note layout: LEGACY** -> follow its inline `Don't Do` and decisions, and mention the next `/handoff-save` migrates them to the facts file.
+     - Clearly distinguish a **branch switch** (`<savedBranch> -> <currentBranch>: +A/-B`), **backward reset / behind commits**, and a same-branch **history rewrite** (rebase/amend/force-push — note that commit references in the note may be stale).
+     - Summarize relevant repo differences since save; do not open source files yet unless the user asks.
+   - **Note layout: LEGACY** -> internalize its inline `Don't Do` and decisions, and mention that the next `/handoff-save` will migrate them to the facts file.
 
-4. **Reply briefly:**
-   - **Objective & Status** in 1-2 lines (include `Done when:` criteria and any `Focus:` if present).
-   - **Waiting on You** items first, as questions.
-   - **Active Errors**, with the exact message, `path:line`, and repro command.
-   - The **immediate next step** (step 1).
-   - **Every `Don't Do` rule** from the facts file (and legacy note) as the rules you'll follow.
-   - Only the **Decisions** and **Environment & Commands** from the facts file that matter for step 1 (mention if more exist in `/handoff-view facts`).
-   - Any repo differences from step 3 or newer **Auto-draft** notice from step 1.
-
-5. **Ask to continue via clickable 1-click buttons:**
-   - Immediately invoke your host's interactive choice/button tool, using the first one that exists in your tool list (`ask_question` in Antigravity, `AskUserQuestion` in Claude Code, `vscode_askQuestions` or `ask_user` in VS Code Copilot, `request_user_input` in Codex, `ask_user` in Copilot CLI; search for it first if tools are deferred; fall back to a plain-text prompt only if none exists):
-     1. `Continue with Step 1 (Recommended)`
-     2. `Run verification check first` *(include this option when an Active Error repro command or fast test/build command is available in the note or facts)*
-     3. `Review the unsaved draft first` *(include only when a draft is NEWER than the saved note; on pick, show it and offer to save it via `/handoff-save`)*
-     4. `Let me adjust priorities`
-   - Wait for the user's selection before changing any code.
+4. **Present a compact, neutral context readout (and stop):**
+   - **Objective & Status:** 1-2 lines (including stopping point, `Done when:` criteria, and any `Focus:`).
+   - **Key Changes & Verified Context:** concise summary of `Modified Files & Key Changes`, key `Verified Facts` (preserving `[hypothesis]` or unverified-edit caveats), and any `Tried & Failed` dead ends to avoid repeating.
+   - **Active Errors & Recorded Open Items:** exact `Active Errors` (`path:line` + repro command, as context) and any `Waiting on You` items listed neutrally as recorded open items (**do NOT turn them into questions asking the user to answer now**).
+   - **Recorded Next Steps:** list the note's `Next Steps` as recorded reference context (not as a prompt asking permission to run them).
+   - **Project Constraints & Facts:** list active `Don't Do` rules you will follow in this session, plus key `Decisions` and `Environment & Commands` from `.facts.md` (mention `/handoff-view facts` if additional entries exist).
+   - **Repo Status Since Save:** state `"Repo unchanged since the handoff."` or summarize the git/worktree differences from step 3 (plus any newer draft / auto-draft notice from step 1).
+   - End with a single passive line such as `"Handoff context loaded."` — **do NOT ask what to work on next, do NOT ask to proceed with Step 1, and do NOT render choice buttons.**

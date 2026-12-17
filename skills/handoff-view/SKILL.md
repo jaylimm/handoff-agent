@@ -28,7 +28,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill folder>/scripts/hand
 1. Run the matching command from the table.
    - **ERROR: No saved note / facts file found** -> tell the user there is nothing saved for this target (show the path), run `list` (to reveal any slot notes or other projects), show the result, and stop.
 2. Show the text (everything after the `---` line) to the user **exactly as printed**, rendered as Markdown. Don't summarize, reorder, or rewrite it.
-3. After it, add one concise line with the file path plus `"Run /handoff-resume to continue from it, or /handoff-edit to change it."` When showing a note and the output above `---` includes a `Facts:` line, also mention `"/handoff-view facts to inspect project facts."`
+3. After it, add one concise line with the file path plus `"Run /handoff-resume to load this context in a session, or /handoff-edit to change it."` When showing a note and the output above `---` includes a `Facts:` line, also mention `"/handoff-view facts to inspect project facts."`
 
 ## Rules
 
