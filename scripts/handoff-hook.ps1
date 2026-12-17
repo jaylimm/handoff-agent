@@ -187,7 +187,7 @@ try {
     if ($autoDraftLine) { $statusParts.Add('newer auto-draft available') }
 
     $detail = if ($statusParts.Count -gt 0) { " ($($statusParts -join ', '))" } else { '' }
-    $msg = "Handoff note available$detail. Run ``/handoff-resume`` to continue or ``/handoff-view`` to inspect."
+    $msg = "Handoff note available$detail. Run ``/handoff-resume`` to load context or ``/handoff-view`` to inspect."
 
     $step = [ordered]@{
         systemMessage = [ordered]@{

@@ -492,7 +492,7 @@ Describe 'install.ps1 - Modes, Bundles, Hooks & Safety' {
         }
     }
 
-    It 'satisfies repo red-lines: zero AGENTS.md/CLAUDE.md, synced manifests, and clickable confirmation UX in skills' {
+    It 'satisfies repo red-lines: zero AGENTS.md/CLAUDE.md, synced manifests, auto-save/passive-resume UX, and edit confirmation' {
         $root = Get-HandoffRepoRoot
         Assert-FileNotExists (Join-Path $root 'agent.md')
         Assert-FileNotExists (Join-Path $root 'AGENTS.md')
@@ -509,18 +509,28 @@ Describe 'install.ps1 - Modes, Bundles, Hooks & Safety' {
         Assert-Equal (@($versions | Select-Object -Unique).Count) 1 "Plugin manifest versions drifted: $($versions -join ', ')"
 
         $saveSkill = Read-Utf8Text -Path (Join-Path $root 'skills\handoff-save\SKILL.md')
-        Assert-Contains $saveSkill 'ask_question' 'handoff-save/SKILL.md should wire interactive button tools'
-        Assert-Contains $saveSkill 'AskUserQuestion' 'handoff-save/SKILL.md should wire Claude Code AskUserQuestion'
-        Assert-Contains $saveSkill 'vscode_askQuestions' 'handoff-save/SKILL.md should wire VS Code vscode_askQuestions'
-        Assert-Contains $saveSkill '-DiscardDraft' 'handoff-save/SKILL.md should use edit -DiscardDraft on Cancel'
+        Assert-NotContains $saveSkill 'DRAFT NOT SAVED YET' 'handoff-save/SKILL.md should auto-save without confirmation gates'
+        Assert-NotContains $saveSkill 'Save note & facts (Recommended)' 'handoff-save/SKILL.md should not prompt Save/Cancel buttons'
+        Assert-Contains $saveSkill '/handoff-edit' 'handoff-save/SKILL.md should point users to /handoff-edit for adjustments'
+        Assert-Contains $saveSkill 'final saved note' 'handoff-save/SKILL.md should display the final saved note'
+        Assert-Contains $saveSkill '-DiscardDraft' 'handoff-save/SKILL.md should reference edit -DiscardDraft'
         Assert-NotContains $saveSkill '../handoff-save/scripts/handoff.ps1'
 
+        $resumeSkill = Read-Utf8Text -Path (Join-Path $root 'skills\handoff-resume\SKILL.md')
+        Assert-NotContains $resumeSkill 'Continue with Step 1' 'handoff-resume/SKILL.md must not prompt Continue with Step 1'
+        Assert-NotContains $resumeSkill 'Let me adjust priorities' 'handoff-resume/SKILL.md must not offer action choice buttons'
+        Assert-Contains $resumeSkill 'Context-only load' 'handoff-resume/SKILL.md should enforce passive context-only loading'
+        Assert-Contains $resumeSkill '-DiscardDraft' 'handoff-resume/SKILL.md should reference edit -DiscardDraft'
+
         $editSkill = Read-Utf8Text -Path (Join-Path $root 'skills\handoff-edit\SKILL.md')
+        Assert-Contains $editSkill 'ask_question' 'handoff-edit/SKILL.md should wire interactive button tools'
+        Assert-Contains $editSkill 'AskUserQuestion' 'handoff-edit/SKILL.md should wire Claude Code AskUserQuestion'
+        Assert-Contains $editSkill 'vscode_askQuestions' 'handoff-edit/SKILL.md should wire VS Code vscode_askQuestions'
         Assert-Contains $editSkill '-DiscardDraft' 'handoff-edit/SKILL.md should use edit -DiscardDraft on Cancel'
         Assert-Contains $editSkill '-SkipAccuracy' 'handoff-edit/SKILL.md should reference -SkipAccuracy'
 
-        $resumeSkill = Read-Utf8Text -Path (Join-Path $root 'skills\handoff-resume\SKILL.md')
-        Assert-Contains $resumeSkill '-DiscardDraft' 'handoff-resume/SKILL.md should reference edit -DiscardDraft'
+        $vscAgent = Read-Utf8Text -Path (Join-Path $root 'com.github.copilot\agents\handoff.agent.md')
+        Assert-NotContains $vscAgent 'Continue with step 1' 'handoff.agent.md should not nudge step 1 execution'
 
         foreach ($s in @('handoff-edit', 'handoff-view', 'handoff-resume')) {
             $txt = Read-Utf8Text -Path (Join-Path $root "skills\$s\SKILL.md")

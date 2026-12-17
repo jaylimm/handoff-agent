@@ -1077,6 +1077,83 @@ Describe 'handoff.ps1 - Concurrency, Backups & AutoDraft' {
             Assert-Equal $info1.ExitCode 0
             Assert-Match $info1.Output 'Auto-draft exists:\s+yes' 'info should surface Auto-draft exists: yes when newer than saved note'
             Assert-Match $info1.Output 'Draft exists: yes \(.*written \d{4}-\d{2}-\d{2} \d{2}:\d{2}, NEWER than saved note\)' 'info should flag an unconfirmed draft newer than the saved note'
+            Assert-Contains $info1.Output 'wip.txt' 'info should list uncommitted file names underneath Uncommitted count'
+
+            # Saving a curated note replaces and cleans up the stale .auto-draft.md snapshot
+            Write-Utf8NoBom -Path $draftPath -Content (New-ValidNoteDraft -Objective '- Goal: curated v2' -Modified '- `wip.txt:1` - wip file')
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save')).ExitCode 0
+            Assert-FileNotExists $autoDraftPath 'Curated save should remove stale .auto-draft.md'
+        } finally {
+            Remove-TestSandbox $sb
+        }
+    }
+
+    It 'validates Markdown/file:// links, line-number bounds, Active Errors paths, feature-branch baseline, and changes -Preview links' {
+        $sb = New-TestSandbox
+        try {
+            Initialize-TestGitRepo -Sandbox $sb
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir 'src/auth.ts') -Content ("line1`nline2`nline3`nline4`nline5`n")
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir 'src/login.ts') -Content ("a`nb`nc`n")
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir 'src/app/[id]/page.tsx') -Content ("p1`np2`np3`np4`n")
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('add', '-A') -Sandbox $sb
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('commit', '-m', 'chore: seed multi-line files') -Sandbox $sb
+
+            # Feature branch commit older than 24h should still count as valid changed file on first save
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('checkout', '-b', 'feat/old-branch-work') -Sandbox $sb
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir 'src/featureOld.ts') -Content ("f1`nf2`n")
+            $null = Invoke-TestGit -RepoDir $sb.RepoDir -GitArgs @('add', 'src/featureOld.ts') -Sandbox $sb
+            $oldDate = '2024-01-10T12:00:00Z'
+            $oldEnv = New-SandboxEnv -Sandbox $sb -ExtraEnv @{ GIT_AUTHOR_DATE = $oldDate; GIT_COMMITTER_DATE = $oldDate }
+            $commitRes = Invoke-Process -FilePath 'git' -ArgumentList @('-C', $sb.RepoDir, 'commit', '-m', 'feat: old branch file') -WorkingDirectory $sb.RepoDir -Environment $oldEnv
+            Assert-Equal $commitRes.ExitCode 0 "Backdated commit failed: $($commitRes.Output)"
+
+            # Also modify src/auth.ts in working tree
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir 'src/auth.ts') -Content ("line1`nline2-updated`nline3`nline4`nline5`n")
+
+            $info = Invoke-Handoff -Sandbox $sb -Arguments @('info')
+            $draftPath = Get-InfoField -Output $info.Output -Label 'Draft'
+            $repoSlash = ($sb.RepoDir -replace '\\', '/').TrimEnd('/')
+            $fileUriAuth = "file:///$repoSlash/src/auth.ts"
+            $fileUriRoute = "file:///$repoSlash/src/app/%5Bid%5D/page.tsx"
+
+            # 1) Valid Markdown & file:// links with in-bounds #L and :line:col, plus >24h feature branch file
+            $validMod = @(
+                "- [auth.ts]($fileUriAuth#L1-L5) - updated line 2"
+                "- [page.tsx]($fileUriRoute#L2-L4) [read] - route reference"
+                '- [featureOld.ts](src/featureOld.ts#L1-L2) - feature branch helper'
+                '- [external docs](https://example.com/docs/not-a-repo-file.ts) - external reference'
+            ) -join "`n"
+            $validErr = @(
+                '- Error at `src/login.ts:2:5` (repro: `npm test`)'
+                '- Stack frame at internal/process/task_queues.js:95:5 and node_modules/pkg/index.js:999'
+            ) -join "`n"
+            Write-Utf8NoBom -Path $draftPath -Content (New-ValidNoteDraft -Modified $validMod -ActiveErrors $validErr)
+            $chkOk = Invoke-Handoff -Sandbox $sb -Arguments @('check')
+            Assert-Equal $chkOk.ExitCode 0 "check failed: $($chkOk.Output)"
+            Assert-Match $chkOk.Output 'Accuracy:\s+OK' "Expected Accuracy: OK for valid file:// & feature-branch refs:`n$($chkOk.Output)"
+
+            # Save note, advance src/auth.ts, and verify changes -Preview resolves file:// link targets
+            Assert-Equal (Invoke-Handoff -Sandbox $sb -Arguments @('save')).ExitCode 0
+            Write-Utf8NoBom -Path (Join-Path $sb.RepoDir 'src/auth.ts') -Content ("line1`nline2-v3`nline3`nline4`nline5`n")
+            $preview = Invoke-Handoff -Sandbox $sb -Arguments @('changes', '-Preview')
+            Assert-Equal $preview.ExitCode 0
+            Assert-Contains $preview.Output 'line2-v3' 'changes -Preview should diff files referenced via file:/// Markdown links'
+
+            # 2) Out-of-bounds line numbers & typo path inside Active Errors trigger non-blocking warnings on check and save
+            $badMod = "- [auth.ts]($fileUriAuth#L2-L50) - stale line range"
+            $badErr = @(
+                '- Crash in `src/login.ts:40` and `src/typo-missing.ts:10`'
+            ) -join "`n"
+            Write-Utf8NoBom -Path $draftPath -Content (New-ValidNoteDraft -Modified $badMod -ActiveErrors $badErr)
+            $chkWarn = Invoke-Handoff -Sandbox $sb -Arguments @('check')
+            Assert-Equal $chkWarn.ExitCode 0 'Line/path warnings must not fail check'
+            Assert-Contains $chkWarn.Output "'src/auth.ts#L2-L50' exceeds file length (5 lines)"
+            Assert-Contains $chkWarn.Output "[Active Errors] 'src/login.ts:40' exceeds file length (3 lines)"
+            Assert-Contains $chkWarn.Output "[Active Errors] 'src/typo-missing.ts' is not in the repo"
+
+            $saveWarn = Invoke-Handoff -Sandbox $sb -Arguments @('save')
+            Assert-Equal $saveWarn.ExitCode 0 'Line/path warnings must not block save'
+            Assert-Contains $saveWarn.Output 'Accuracy:' 'save should surface remaining Accuracy warnings'
         } finally {
             Remove-TestSandbox $sb
         }

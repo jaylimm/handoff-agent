@@ -1,13 +1,13 @@
 # handoff-agent
 
-Per-project session handoff notes for **VS Code Copilot**, **VS Code Insiders**, **Copilot CLI**, **Antigravity**, **Claude Code**, and **Codex**: save where you stopped with 1-click confirmation, read it back, and continue in a new chat without re-explaining.
+Per-project session handoff notes for **VS Code Copilot**, **VS Code Insiders**, **Copilot CLI**, **Antigravity**, **Claude Code**, and **Codex**: automatically save where you stopped, review the final note in chat, and load compact context in a new session without re-explaining.
 
 - **Zero repo pollution.** Notes, facts, drafts, archives, and backups stay strictly outside your project repository (never committed, and `handoff-agent` never creates `agent.md`, `AGENTS.md`, `CLAUDE.md`, or any file inside your repos).
-- **1-click Save / Confirm buttons.** Drafts and `+ added / - removed` facts diffs are shown in chat with clickable confirmation buttons (`Save`, `Save note only`, `Cancel`) — no typing `"save"`, and clicking `Cancel` cleans up temporary drafts automatically.
+- **Frictionless auto-save & passive context load.** `/handoff-save` validates and saves your session note and lasting project facts automatically without double-confirmation prompts, then shows the final saved note right in chat (use `/handoff-edit` anytime to adjust it). `/handoff-resume` loads a compact context readout in a new session without asking you for decisions or starting work — you decide what to do next.
 - **Worktree-shared lasting facts.** Decisions, `Don't Do` rules, and build/test commands live in a `.facts.md` file keyed by git common dir so `git worktree` checkouts share the same project knowledge.
 - **Optional slots for parallel tasks.** One default note per checkout, plus opt-in `-Slot <name>` or `-Branch` notes when juggling parallel branches or chats.
 - **Repo-checked & secret-scanned.** Resume verifies repo match, distinguishes branch switches/resets/rewrites, detects worktree drift, strips credentials from remote URLs, and blocks suspected secrets with per-finding allowlist IDs.
-- **Accuracy check before saving.** `check` compares the note's "Modified Files" list with git and warns about changed files the note forgets, files it claims changed that didn't, and paths that don't exist. Tag read-only reference files `[read]`. Warnings never block a save.
+- **Accuracy check against git & disk.** `info` surfaces uncommitted files and commits upfront, and `check` / `save` cross-check `Modified Files & Key Changes` and `Active Errors` (including Markdown and `file://` links) against git and file line counts — catching forgotten changed files, unchanged files missing `[read]`, wrong paths, and out-of-bounds `path:line` numbers. Warnings never block a save.
 
 ## Project Structure
 
@@ -21,7 +21,7 @@ handoff-agent/
 ├── scripts/
 │   └── handoff-hook.ps1                 # optional hook handler (Antigravity SessionStart, Claude PreCompact)
 ├── com.github.copilot/agents/
-│   └── handoff.agent.md                 # @Handoff chat agent (VS Code, with Continue in Agent button)
+│   └── handoff.agent.md                 # @Handoff chat agent (VS Code)
 ├── agents/
 │   └── handoff.md                       # Handoff agent (Antigravity)
 ├── skills/
@@ -122,11 +122,11 @@ All four skills use `disable-model-invocation: true`, so they are triggered expl
 
 | Command | What it does |
 |---|---|
-| `/handoff-save [focus]` | Drafts a fresh session note (optionally focused on a next goal, or scoped to `-Slot <name>` / `-Branch`) plus proposed project facts updates, ends the preview with `⚠️ DRAFT NOT SAVED YET`, displays clickable **Save / Save note only / Edit draft / Cancel** buttons (or clear reply fallback if buttons don't render), cleans up drafts via `edit -DiscardDraft` on Cancel, and saves atomically. |
-| `/handoff-edit <change>` | Changes only what you ask in the note or facts (passing `-SkipAccuracy` for targeted edits, or restoring the prior backup via `edit -Prev`), shows the diff with `⚠️ EDIT NOT SAVED YET` and clickable **Save / Edit draft / Cancel** buttons. |
+| `/handoff-save [focus]` | Validates and automatically saves a fresh session note (optionally focused on a next goal, or scoped to `-Slot <name>` / `-Branch`) plus conservative project facts updates without confirmation prompts, then displays the final saved note in chat. |
+| `/handoff-edit <change>` | Changes only what you ask in the note or facts (passing `-SkipAccuracy` for targeted edits, or restoring the prior backup via `edit -Prev`), shows the diff with `⚠️ EDIT NOT SAVED YET` and clickable **Save / Edit draft / Cancel** buttons (`edit -DiscardDraft` on Cancel). |
 | `/handoff-view [facts]` | Shows this project's saved note (or shared facts file, or a slot/branch note) verbatim, read-only. |
-| `/handoff-resume` | Reads the note and shared facts, checks for unconfirmed drafts (including a first-time draft before any saved note exists), checks git/worktree drift (handling non-git/0-commit repos cleanly), summarizes, and offers clickable **Continue with Step 1 / Run verification check first / Review the unsaved draft first / Let me adjust priorities** buttons. |
-| `@Handoff <request>` | Plain-language agent for all of the above, plus listing notes across all projects and deleting a note (with cleanup of `.prev*`/`.draft.md`/`.auto-draft.md`) after confirmation. VS Code (includes a static **Continue in Agent** button for continuing after resume) and Antigravity only. |
+| `/handoff-resume` | Reads the note and shared facts, surfaces any unsaved drafts, checks git/worktree drift (handling non-git/0-commit repos cleanly), and presents a compact, passive context readout without asking for decisions or starting work. |
+| `@Handoff <request>` | Plain-language agent for all of the above, plus listing notes across all projects and deleting a note (with cleanup of `.prev*`/`.draft.md`/`.auto-draft.md`) after confirmation. VS Code and Antigravity only. |
 
 **Per tool:** VS Code, VS Code Insiders, Copilot CLI, Antigravity, and Claude Code use `/handoff-save`, etc. Codex uses `$handoff-save` (or `/skills`).
 
@@ -148,7 +148,7 @@ Each checkout's default note is `<folder>-<hash>.md` in `<HANDOFF_DIR>` (named/b
 ## Next Steps                       <- numbered; step 1 is the immediate next action
 ```
 
-**Facts** (`<canonical-folder>-<hash>.facts.md`): lasting project knowledge shared across `git worktree` checkouts and surviving every save. Aim for under 140 lines (hard limit 150; `/handoff-save` proposes compacting or archiving older entries to `.facts.archive.md` outside the repo once facts grow past 140 lines):
+**Facts** (`<canonical-folder>-<hash>.facts.md`): lasting project knowledge shared across `git worktree` checkouts and surviving every save. Aim for under 140 lines (hard limit 150; `/handoff-save` compacts or archives older entries to `.facts.archive.md` outside the repo once facts grow past 140 lines):
 
 ```markdown
 ## Decisions                        <- each with "Why:" and YYYY-MM-DD date
